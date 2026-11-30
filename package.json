@@ -1,0 +1,15 @@
+{
+  "name": "tesla-media",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-hosted Tesla browser media player for Jellyfin (all libraries + playlists) and YouTube with canvas rendering",
+  "scripts": {
+    "dev": "concurrently \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix client run build",
+    "start": "node server/index.js",
+    "install:all": "npm --prefix server install && npm --prefix client install"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

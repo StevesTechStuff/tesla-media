@@ -1,0 +1,23 @@
+services:
+  tesla-media:
+    build: .
+    container_name: tesla-media
+    init: true
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      - PORT=3001
+      - DATA_DIR=/data
+      # Optional: mount a YouTube cookies.txt file for yt-dlp playback
+      # - YT_COOKIES_FILE=/config/cookies.txt
+    volumes:
+      - ./data:/data
+    #   - ./cookies.txt:/config/cookies.txt:ro
+    networks:
+      - default
+      - external
+
+networks:
+  external:
+    external: true
