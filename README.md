@@ -40,24 +40,34 @@ Tesla's built-in browser pauses standard HTML5 `<video>` elements as soon as the
 - **Touch-optimized dark UI**: Large center-screen **-10s / Play-Pause / +10s** buttons, **double-tap left/right** to skip 10s, tap-to-toggle HUD with 3.5s auto-hide, **1x / 1.25x / 1.5x / 2x** playback speed, and a **Night Dimmer** (`100% / 75% / 50%`).
 - **Steering-wheel controls**: Integrates with the browser Media Session API for Play/Pause, Next/Previous track, and Seek.
 - **One-tap Full Screen**: Header shortcut to launch the app edge-to-edge in Tesla Theatre mode while parked.
-- **Cell → Wi-Fi & Dead-Zone Recovery**: Includes a 30s WebSocket keepalive ping (prevents Cloudflare's 100s idle timeout), a 6-second stall watchdog, and network-change listeners to detect half-open cellular sockets and automatically resume at your exact timestamp.
+- **Cell → Wi-Fi & Dead-Zone Recovery**: Includes a 30s WebSocket keepalive ping, a 6-second stall watchdog, and network-change listeners to detect half-open cellular sockets and automatically resume at your exact timestamp.
 - **Server guardrails**: Configurable global (`MAX_STREAMS`) and per-IP (`MAX_STREAMS_PER_IP`) stream limits plus automatic cleanup of unresponsive connections.
 
 ---
 
 ## Quick Start (Docker Compose)
 
-The Docker image bundles Node.js 22, FFmpeg (with `libx264` and `aac`), and `yt-dlp`:
+The Docker image bundles Node.js 22, FFmpeg (with `libx264` and `aac`), and `yt-dlp`.
 
+### 1. Clone the repository
+```bash
+git clone https://github.com/StevesTechStuff/tesla-media.git
+cd tesla-media
+```
+
+### 2. Review `docker-compose.yml`
+If you don't use an external Docker network for a reverse proxy or tunnel, remove the `networks:` section at the bottom of `docker-compose.yml` (and the `external` entry under `tesla-media`).
+
+### 3. Build and start
 ```bash
 docker compose up -d --build
 ```
 
-The app listens on port **`3001`** (`http://<your-host>:3001`).
+The app will be available at `http://<your-server-ip>:3001`.
 
-### Configuration (`docker-compose.yml`)
+### Environment Variables
 
-| Environment Variable | Default | Description |
+| Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PORT` | `3001` | HTTP & WebSocket server port |
 | `DATA_DIR` | `/data` | Persistent directory for YouTube sessions & `yt-dlp` cache |
@@ -65,14 +75,20 @@ The app listens on port **`3001`** (`http://<your-host>:3001`).
 | `MAX_STREAMS_PER_IP` | `2` | Maximum simultaneous streams per client IP (oldest is replaced) |
 | `YT_COOKIES_FILE` | *(unset)* | Optional path to a Netscape `cookies.txt` file for `yt-dlp` |
 
-### Exposing via Cloudflare Tunnel
+---
 
-`docker-compose.yml` attaches `tesla-media` to an external Docker network named `external` (shared with `cloudflared`). In Cloudflare Zero Trust (**Networks → Tunnels → Public Hostname**):
+## Accessing from Your Tesla (HTTPS Required)
 
-- **Service Type**: `HTTP`
-- **URL**: `tesla-media:3001`
+To reach TeslaMedia from your car over cellular or a phone hotspot, expose port `3001` over **HTTPS** with **WebSockets enabled**. Any standard self-hosted approach works:
 
-*(If you don't use an `external` Docker network, remove the `external` network entries from `docker-compose.yml`.)*
+- **Reverse Proxy (Caddy, Nginx Proxy Manager, Traefik, SWAG)**:
+  - Point your domain (e.g. `tesla.yourdomain.com`) to `http://<server-ip>:3001` (or `http://tesla-media:3001` on a shared Docker network) with **WebSockets Support** enabled.
+- **Cloudflare Tunnel (`cloudflared`)**:
+  - Add a Public Hostname in Cloudflare Zero Trust pointing to `http://<server-ip>:3001` (or `http://tesla-media:3001` if `cloudflared` shares a Docker network with `tesla-media`).
+- **Tailscale Funnel**:
+  - Run `tailscale funnel 3001` to expose the app over HTTPS with zero port forwarding.
+
+> **Tip:** In your Tesla's Wi-Fi settings, enable **Remain Connected in Drive** if you use a phone hotspot, and bookmark your HTTPS URL in the car's browser.
 
 ---
 
