@@ -360,26 +360,33 @@ export default function MediaPlayer({
     let player = null;
     let prebufferTimer = null;
     let startedPlayback = false;
+    const jsmpegOpts = {
+      canvas: canvasRef.current,
+      audio: true,
+      video: !isAudioOnly,
+      autoplay: false,
+      loop: false,
+      disableGl: false,
+      pauseWhenHidden: false,
+      reconnectInterval: 0,
+      videoBufferSize: 4 * 1024 * 1024,
+      audioBufferSize: 1024 * 1024,
+      maxAudioLag: 0.5,
+      onVideoDecode: () => {
+        if (!destroyed) setIsLoading(false);
+      },
+      onAudioDecode: () => {
+        if (!destroyed && isAudioOnly) setIsLoading(false);
+      },
+    };
     try {
-      player = new JSMpeg.Player(wsUrl, {
-        canvas: canvasRef.current,
-        audio: true,
-        video: !isAudioOnly,
-        autoplay: false,
-        loop: false,
-        disableGl: false,
-        pauseWhenHidden: false,
-        reconnectInterval: 0,
-        videoBufferSize: 4 * 1024 * 1024,
-        audioBufferSize: 1024 * 1024,
-        maxAudioLag: 0.5,
-        onVideoDecode: () => {
-          if (!destroyed) setIsLoading(false);
-        },
-        onAudioDecode: () => {
-          if (!destroyed && isAudioOnly) setIsLoading(false);
-        },
-      });
+      try {
+        player = new JSMpeg.Player(wsUrl, jsmpegOpts);
+      } catch (glErr) {
+        // Fallback to Canvas 2D renderer if WebGL context is unavailable
+        console.warn('[JSMpeg] WebGL failed, falling back to Canvas 2D:', glErr.message);
+        player = new JSMpeg.Player(wsUrl, { ...jsmpegOpts, disableGl: true });
+      }
       player.volume = isMuted ? 0 : volume;
       jsmpegRef.current = player;
 
@@ -720,6 +727,7 @@ export default function MediaPlayer({
         {mode === 'canvas' ? (
           <>
             <canvas
+              key={`${effectiveCodec}-${streamVersion}`}
               ref={canvasRef}
               className={`max-w-full max-h-full w-full h-full object-contain ${isAudioOnly ? 'hidden' : 'block'}`}
             />
