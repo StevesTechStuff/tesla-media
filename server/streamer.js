@@ -289,6 +289,10 @@ export function attachStreamWebSocket(httpServer) {
         });
 
         args.push(...paceArgs);
+        args.push(
+          '-headers',
+          `X-Emby-Token: ${token}\r\nAuthorization: MediaBrowser Client="TeslaMedia", Device="Tesla Browser", DeviceId="tesla-media-web-client", Version="1.0.0", Token="${token}"\r\n`
+        );
         args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
         // Fast input-level seeking (-ss before -i): HTTP Range seek on static stream, segment seek on HLS
         if (start > 0 && !isLive) args.push('-ss', String(start));

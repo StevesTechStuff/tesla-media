@@ -151,8 +151,8 @@ export default function MediaPlayer({
         const subs = streams.filter((s) => s.Type === 'Subtitle');
         setAudioTracks(audios);
         setSubtitleTracks(subs);
-        const defAudio = audios.find((a) => a.IsDefault) || audios[0];
-        if (defAudio) setSelectedAudioIndex(defAudio.Index);
+        // Leave selectedAudioIndex null by default so Jellyfin uses static direct stream
+        // without restarting playback; only send AudioStreamIndex when user picks another track.
       })
       .catch(() => {});
     return () => {
@@ -941,51 +941,51 @@ export default function MediaPlayer({
 
         {/* Top HUD Bar */}
         <div
-          className={`absolute top-0 inset-x-0 bg-gradient-to-b from-black/90 via-black/50 to-transparent p-4 flex items-center justify-between transition-opacity duration-300 ${
+          className={`absolute top-0 inset-x-0 bg-gradient-to-b from-black/95 via-black/60 to-transparent px-3 py-3 flex flex-wrap items-center justify-between gap-2 transition-opacity duration-300 ${
             showHud ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
           onClick={(e) => e.stopPropagation()}
         >
-          <div className="flex items-center gap-4 min-w-0">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
             <button
               onClick={onClose}
-              className="p-3 rounded-xl bg-zinc-900/80 hover:bg-zinc-800 text-white border border-zinc-700/60"
+              className="p-2.5 rounded-xl bg-zinc-900/85 hover:bg-zinc-800 text-white border border-zinc-700/60 shrink-0"
               title="Close player"
             >
-              <X className="w-6 h-6" />
+              <X className="w-5 h-5" />
             </button>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 text-xs font-bold uppercase rounded bg-red-600/90 text-white">
+                <span className="px-2 py-0.5 text-[11px] font-bold uppercase rounded bg-red-600/90 text-white shrink-0">
                   {item.source}
                 </span>
                 {item.isLive && (
-                  <span className="px-2 py-0.5 text-xs font-bold uppercase rounded bg-emerald-600 text-white">
+                  <span className="px-2 py-0.5 text-[11px] font-bold uppercase rounded bg-emerald-600 text-white shrink-0">
                     LIVE
                   </span>
                 )}
-                <h2 className="text-lg font-bold text-white truncate">{item.title}</h2>
+                <h2 className="text-base font-bold text-white truncate">{item.title}</h2>
               </div>
               {item.subtitle && (
-                <p className="text-sm text-zinc-400 truncate">{item.subtitle}</p>
+                <p className="text-xs text-zinc-400 truncate">{item.subtitle}</p>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             {/* Night Dimmer Toggle (100% -> 75% -> 50%) */}
             <button
               onClick={() =>
                 setDimLevel((d) => (d === 0 ? 0.25 : d === 0.25 ? 0.5 : 0))
               }
-              className={`px-3 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-1.5 border ${
+              className={`px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1 border ${
                 dimLevel > 0
                   ? 'bg-indigo-600/30 border-indigo-500/60 text-indigo-200'
                   : 'bg-zinc-900/80 border-zinc-700 text-zinc-300 hover:bg-zinc-800'
               }`}
               title="Night driving dimmer (100% / 75% / 50%)"
             >
-              {dimLevel > 0 ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+              {dimLevel > 0 ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
               <span>{Math.round((1 - dimLevel) * 100)}%</span>
             </button>
 
@@ -997,15 +997,15 @@ export default function MediaPlayer({
                     setShowTracks((s) => !s);
                     setShowQueue(false);
                   }}
-                  className={`px-3.5 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-1.5 border ${
+                  className={`px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1 border ${
                     showTracks || selectedSubtitleIndex >= 0
                       ? 'bg-purple-600/30 border-purple-500 text-purple-200'
                       : 'bg-zinc-900/80 border-zinc-700 text-zinc-300 hover:bg-zinc-800'
                   }`}
                   title="Audio & Subtitles"
                 >
-                  <Subtitles className="w-4 h-4" />
-                  <span>CC / Audio</span>
+                  <Subtitles className="w-3.5 h-3.5" />
+                  <span>CC</span>
                 </button>
               )}
 
@@ -1013,15 +1013,15 @@ export default function MediaPlayer({
             {item.source === 'jellyfin' && !item.isLive && (
               <button
                 onClick={() => markJellyfinWatched(!isPlayed)}
-                className={`px-3.5 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-1.5 border ${
+                className={`px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1 border ${
                   isPlayed
                     ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-300'
                     : 'bg-zinc-900/80 border-zinc-700 text-zinc-300 hover:bg-zinc-800'
                 }`}
                 title="Toggle Watched status on Jellyfin"
               >
-                <CheckCircle2 className="w-4 h-4" />
-                {isPlayed ? 'Watched' : 'Mark Watched'}
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {isPlayed ? 'Watched' : 'Mark'}
               </button>
             )}
 
@@ -1036,7 +1036,7 @@ export default function MediaPlayer({
                   }
                   setSpeed(next);
                 }}
-                className={`px-3 py-2.5 rounded-xl text-sm font-bold border ${
+                className={`px-2.5 py-2 rounded-xl text-xs font-bold border ${
                   speed !== 1
                     ? 'bg-amber-600/25 border-amber-500/60 text-amber-200'
                     : 'bg-zinc-900/80 border-zinc-700 text-zinc-300 hover:bg-zinc-800'
@@ -1056,17 +1056,17 @@ export default function MediaPlayer({
                   playerMode: mode === 'canvas' ? 'native' : 'canvas',
                 });
               }}
-              className={`px-3.5 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-2 border ${
+              className={`px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 border ${
                 mode === 'canvas'
                   ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-300'
                   : 'bg-zinc-900/80 border-zinc-700 text-zinc-300'
               }`}
               title="Toggle Canvas (Any Gear) vs Native (Park Only)"
             >
-              {mode === 'canvas' ? <Car className="w-4 h-4" /> : <Monitor className="w-4 h-4" />}
+              {mode === 'canvas' ? <Car className="w-3.5 h-3.5" /> : <Monitor className="w-3.5 h-3.5" />}
               {mode === 'canvas'
-                ? `Any Gear • ${effectiveCodec === 'h264' ? 'H.264' : 'JSMpeg'}`
-                : 'Park Only'}
+                ? `${effectiveCodec === 'h264' ? 'H.264' : 'JSMpeg'}`
+                : 'Park'}
             </button>
 
             {/* Quality Selector */}
@@ -1079,7 +1079,7 @@ export default function MediaPlayer({
                     setSeekOffset(Math.floor(currentTimeRef.current));
                     onUpdateSettings({ ...settings, quality: q });
                   }}
-                  className={`px-3 py-2.5 text-sm font-semibold ${
+                  className={`px-2.5 py-2 text-xs font-semibold ${
                     quality === q ? 'bg-red-600 text-white' : 'text-zinc-300 hover:bg-zinc-800'
                   }`}
                 >
