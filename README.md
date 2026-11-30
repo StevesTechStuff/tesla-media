@@ -78,7 +78,7 @@ The app will be available at `http://<your-server-ip>:3001`.
 ---
 
 ## Accessing from Your Tesla (HTTPS Required)
-
+failed to get webgl contacts
 To reach TeslaMedia from your car over cellular or a phone hotspot, expose port `3001` over **HTTPS** with **WebSockets enabled**. Any standard self-hosted approach works:
 
 - **Reverse Proxy (Caddy, Nginx Proxy Manager, Traefik, SWAG)**:
