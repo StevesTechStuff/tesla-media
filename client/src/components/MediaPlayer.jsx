@@ -80,6 +80,7 @@ export default function MediaPlayer({
   const reconnectCountRef = useRef(0);
   const lastDataAtRef = useRef(Date.now());
   const isScrubbingRef = useRef(false);
+  const pausedAtRef = useRef(0);
 
   // Jellyfin Audio & Subtitle tracks
   const [audioTracks, setAudioTracks] = useState([]);
@@ -640,31 +641,52 @@ export default function MediaPlayer({
     resetHudTimer();
     unlockAudio();
     if (mode === 'canvas') {
-      if (webcodecsRef.current) {
-        if (isPlaying) {
+      if (isPlaying) {
+        pausedAtRef.current = Date.now();
+        if (webcodecsRef.current) {
           webcodecsRef.current.pause();
-          setIsPlaying(false);
         } else {
-          webcodecsRef.current.play();
-          setIsPlaying(true);
+          const player = jsmpegRef.current;
+          const socket = player?.source?.socket;
+          player?.pause();
+          if (socket?.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'pause' }));
+          }
         }
+        setIsPlaying(false);
+        return;
+      }
+
+      // Resuming from pause: reset stall watchdog timestamp immediately
+      lastDataAtRef.current = Date.now();
+      const pausedMs = pausedAtRef.current ? Date.now() - pausedAtRef.current : 0;
+      pausedAtRef.current = 0;
+
+      // Pausing ffmpeg -re via SIGSTOP for >1.5s causes a massive wall-clock catch-up burst
+      // on SIGCONT (which triggers audio buffer overflow/overlap). Restarting cleanly at the
+      // current timestamp hits our 0ms HLS cache / HTTP Range seek with zero burst or double audio!
+      if (!item.isLive && pausedMs > 1500) {
+        if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+        reconnectCountRef.current = 0;
+        setReconnectAttempt(0);
+        setSeekOffset(Math.floor(currentTimeRef.current));
+        setStreamVersion((v) => v + 1);
+        setIsPlaying(true);
+        return;
+      }
+
+      if (webcodecsRef.current) {
+        webcodecsRef.current.play();
+        setIsPlaying(true);
         return;
       }
       const player = jsmpegRef.current;
       const socket = player?.source?.socket;
-      if (isPlaying) {
-        player?.pause();
-        if (socket?.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: 'pause' }));
-        }
-        setIsPlaying(false);
-      } else {
-        player?.play();
-        if (socket?.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: 'resume' }));
-        }
-        setIsPlaying(true);
+      player?.play();
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: 'resume' }));
       }
+      setIsPlaying(true);
     } else if (nativeRef.current) {
       if (nativeRef.current.paused) {
         nativeRef.current.play().catch(() => {});

@@ -45,11 +45,12 @@ export class WebCodecsPlayer {
     this.rafId = null;
     this.lastDrawTimeMs = 0;
 
-    // Web Audio setup (single clean AudioContext, all nodes tracked for clean stop on flush/destroy)
+    // Web Audio setup (single clean AudioContext, all nodes tracked + GainNode swapped on flush)
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     this.audioCtx = new AudioCtx({ sampleRate: 44100 });
+    this.volume = Math.max(0, Math.min(1, volume));
     this.gainNode = this.audioCtx.createGain();
-    this.gainNode.gain.value = volume;
+    this.gainNode.gain.value = this.volume;
     this.gainNode.connect(this.audioCtx.destination);
     this.activeSources = new Set();
     this.audioEpoch = 0;
@@ -164,9 +165,24 @@ export class WebCodecsPlayer {
       } catch {}
     }
     this.activeSources.clear();
+    this.adtsBatch = [];
+    // Swap to a brand-new GainNode so it is physically impossible for any old scheduled
+    // AudioBufferSourceNode in Chromium's audio thread to bleed through and overlap.
+    if (this.audioCtx && this.audioCtx.state !== 'closed') {
+      try {
+        if (this.gainNode) {
+          this.gainNode.gain.value = 0;
+          this.gainNode.disconnect();
+        }
+        this.gainNode = this.audioCtx.createGain();
+        this.gainNode.gain.value = this.volume;
+        this.gainNode.connect(this.audioCtx.destination);
+      } catch {}
+    }
   }
 
   enqueueAdtsFrame(adtsBytes, ptsMs) {
+    if (this.paused) return;
     if (this.adtsBatch.length === 0) {
       this.adtsBatchPtsMs = ptsMs;
     }
@@ -195,6 +211,7 @@ export class WebCodecsPlayer {
   async decodeAndSchedule(arrayBuffer, ptsSec, epoch) {
     if (
       this.destroyed ||
+      this.paused ||
       epoch !== this.audioEpoch ||
       !this.audioCtx ||
       this.audioCtx.state === 'closed'
@@ -209,6 +226,7 @@ export class WebCodecsPlayer {
     }
     if (
       this.destroyed ||
+      this.paused ||
       epoch !== this.audioEpoch ||
       !this.audioCtx ||
       this.audioCtx.state === 'closed'
@@ -343,8 +361,9 @@ export class WebCodecsPlayer {
   }
 
   setVolume(vol) {
+    this.volume = Math.max(0, Math.min(1, vol));
     if (this.gainNode) {
-      this.gainNode.gain.value = Math.max(0, Math.min(1, vol));
+      this.gainNode.gain.value = this.volume;
     }
   }
 
