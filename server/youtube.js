@@ -794,6 +794,8 @@ router.get('/stream/:videoId', async (req, res) => {
       const args = [
         '--js-runtimes',
         'node',
+        '--cache-dir',
+        path.join(DATA_DIR, 'yt-dlp-cache'),
         '--no-warnings',
         '--no-progress',
         '--no-playlist',
@@ -808,9 +810,17 @@ router.get('/stream/:videoId', async (req, res) => {
       args.push(watchUrl);
 
       res.setHeader('Content-Type', 'video/mp4');
-      const proc = spawn(getYtDlpPath(), args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const proc = spawn(getYtDlpPath(), args, { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
       req.on('close', () => {
-        if (!proc.killed) proc.kill('SIGKILL');
+        if (proc.pid && proc.exitCode === null) {
+          try {
+            process.kill(-proc.pid, 'SIGKILL');
+          } catch {
+            try {
+              process.kill(proc.pid, 'SIGKILL');
+            } catch {}
+          }
+        }
       });
       proc.stdout.pipe(res);
       proc.on('close', () => {

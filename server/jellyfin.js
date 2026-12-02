@@ -489,7 +489,13 @@ router.get('/image/:itemId/:imageType', async (req, res) => {
     const url = `${serverUrl}/Items/${encodeURIComponent(itemId)}/Images/${encodeURIComponent(imageType)}?maxWidth=${maxWidth}&quality=85${tag}`;
 
     const upstream = await fetch(url, {
-      headers: token ? { 'X-Emby-Authorization': buildAuthHeader(token) } : {},
+      headers: token
+        ? {
+            Authorization: buildAuthHeader(token),
+            'X-Emby-Authorization': buildAuthHeader(token),
+            'X-Emby-Token': token,
+          }
+        : {},
     });
     if (!upstream.ok) {
       return res.status(upstream.status).end();
@@ -522,7 +528,13 @@ router.get('/stream/:itemId', async (req, res) => {
       subtitleStreamIndex: req.query.subtitleStreamIndex,
     });
 
-    const headers = {};
+    const headers = token
+      ? {
+          Authorization: buildAuthHeader(token),
+          'X-Emby-Authorization': buildAuthHeader(token),
+          'X-Emby-Token': token,
+        }
+      : {};
     if (req.headers.range) headers.Range = req.headers.range;
 
     const upstream = await fetch(streamUrl, { headers });
@@ -560,6 +572,7 @@ export function buildJellyfinStreamUrl({
   mediaSourceId,
   mediaType = 'Video',
   forNative = false,
+  isLive = false,
   quality = '1080p',
   audioStreamIndex,
   subtitleStreamIndex,
@@ -584,10 +597,10 @@ export function buildJellyfinStreamUrl({
     audioStreamIndex !== '' &&
     audioStreamIndex !== null;
 
-  // For Canvas mode without custom subtitle burn-in or alternate audio:
+  // For Canvas mode without Live TV, custom subtitle burn-in, or alternate audio:
   // fetch the static file directly so Jellyfin does ZERO transcoding (no double-transcode skips!)
   // and FFmpeg can do instant HTTP Range seeking (-ss <start>).
-  if (!forNative && !hasSub && !hasCustomAudio) {
+  if (!forNative && !isLive && !hasSub && !hasCustomAudio) {
     params.set('static', 'true');
     return `${base}/Videos/${encodeURIComponent(itemId)}/stream?${params.toString()}`;
   }

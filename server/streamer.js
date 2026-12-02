@@ -180,7 +180,6 @@ export function attachStreamWebSocket(httpServer) {
 
     let ffmpeg = null;
     let ytdlp = null;
-    let ytdlpAudio = null;
     let closed = false;
     let isAlive = true;
 
@@ -241,7 +240,6 @@ export function attachStreamWebSocket(httpServer) {
         if (setForIp.size === 0) streamsByIp.delete(clientIp);
       }
       killProc(ytdlp);
-      killProc(ytdlpAudio);
       killProc(ffmpeg);
     };
 
@@ -294,6 +292,7 @@ export function attachStreamWebSocket(httpServer) {
           mediaSourceId,
           mediaType,
           forNative: false,
+          isLive,
           quality,
           audioStreamIndex,
           subtitleStreamIndex,
@@ -513,11 +512,9 @@ export function attachStreamWebSocket(httpServer) {
           const msg = JSON.parse(raw.toString());
           if (msg.type === 'pause') {
             signalGroup(ytdlp, 'SIGSTOP');
-            signalGroup(ytdlpAudio, 'SIGSTOP');
             signalGroup(ffmpeg, 'SIGSTOP');
           } else if (msg.type === 'resume') {
             signalGroup(ytdlp, 'SIGCONT');
-            signalGroup(ytdlpAudio, 'SIGCONT');
             signalGroup(ffmpeg, 'SIGCONT');
           }
         } catch {
@@ -566,7 +563,6 @@ export function attachStreamWebSocket(httpServer) {
 
       ffmpeg.on('close', (code) => {
         killProc(ytdlp);
-        killProc(ytdlpAudio);
         if (code !== 0 && !closed) {
           if (resolvedYoutubeId) invalidateYoutubeStreamCache(resolvedYoutubeId);
           console.error(`[ffmpeg exit ${code}]`, stderrTail.trim());

@@ -79,6 +79,7 @@ export default function MediaPlayer({
   const reconnectTimerRef = useRef(null);
   const reconnectCountRef = useRef(0);
   const lastDataAtRef = useRef(Date.now());
+  const isScrubbingRef = useRef(false);
 
   // Jellyfin Audio & Subtitle tracks
   const [audioTracks, setAudioTracks] = useState([]);
@@ -103,9 +104,9 @@ export default function MediaPlayer({
     setShowHud(true);
     if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
     hideTimerRef.current = setTimeout(() => {
-      if (!showQueue) setShowHud(false);
+      if (!showQueue && !showTracks) setShowHud(false);
     }, 3500);
-  }, [showQueue]);
+  }, [showQueue, showTracks]);
 
   // Always auto-hide HUD 3.5s after playback starts (fixes stuck center buttons on initial load)
   useEffect(() => {
@@ -227,6 +228,10 @@ export default function MediaPlayer({
   useEffect(() => {
     if (prevItemIdRef.current === item?.id) return;
     prevItemIdRef.current = item?.id;
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    reconnectCountRef.current = 0;
+    setReconnectAttempt(0);
+    lastDataAtRef.current = Date.now();
     const startSec = item?.resumeSeconds || 0;
     playSessionIdRef.current = `teslamedia-${Date.now()}`;
     markedPlayedRef.current = Boolean(item?.isPlayed);
@@ -533,6 +538,7 @@ export default function MediaPlayer({
   useEffect(() => {
     if (mode !== 'canvas' || !isPlaying || isLoading) return;
     const interval = setInterval(() => {
+      if (isScrubbingRef.current) return;
       setCurrentTime((t) => {
         const next = t + speed;
         return duration > 0 ? Math.min(next, duration) : next;
@@ -669,9 +675,15 @@ export default function MediaPlayer({
     const clamped = Math.max(0, duration > 0 ? Math.min(targetSec, duration - 1) : targetSec);
     resetHudTimer();
     unlockAudio();
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    reconnectCountRef.current = 0;
+    setReconnectAttempt(0);
     setCurrentTime(clamped);
+    currentTimeRef.current = clamped;
     if (mode === 'canvas') {
-      setSeekOffset(clamped);
+      setSeekOffset(Math.floor(clamped));
+      // Always bump streamVersion so seeking back to 0:00 restarts even if seekOffset was already 0
+      setStreamVersion((v) => v + 1);
       setIsPlaying(true);
     } else if (nativeRef.current) {
       nativeRef.current.currentTime = clamped;
@@ -945,6 +957,10 @@ export default function MediaPlayer({
               <button
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+                  reconnectCountRef.current = 0;
+                  setReconnectAttempt(0);
+                  lastDataAtRef.current = Date.now();
                   setError('');
                   setIsLoading(true);
                   setStreamVersion((v) => v + 1);
@@ -1203,9 +1219,21 @@ export default function MediaPlayer({
                 min={0}
                 max={duration}
                 value={Math.min(currentTime, duration)}
+                onMouseDown={() => {
+                  isScrubbingRef.current = true;
+                }}
+                onTouchStart={() => {
+                  isScrubbingRef.current = true;
+                }}
                 onChange={(e) => setCurrentTime(Number(e.target.value))}
-                onMouseUp={(e) => seekTo(Number(e.target.value))}
-                onTouchEnd={(e) => seekTo(Number(e.target.value))}
+                onMouseUp={(e) => {
+                  isScrubbingRef.current = false;
+                  seekTo(Number(e.target.value));
+                }}
+                onTouchEnd={(e) => {
+                  isScrubbingRef.current = false;
+                  seekTo(Number(e.target.value));
+                }}
                 className="flex-1 h-2.5 accent-red-600 bg-zinc-700 rounded-lg cursor-pointer"
               />
               <span className="text-sm font-mono text-zinc-400 w-16">
