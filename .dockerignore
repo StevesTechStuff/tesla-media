@@ -3,4 +3,7 @@ client/node_modules
 server/node_modules
 server/bin
 client/dist
+data
+.env
+*.log
 .git

@@ -65,7 +65,13 @@ function getJfContext(req) {
 }
 
 async function jfFetch(serverUrl, path, { token, method = 'GET', body } = {}) {
-  const url = `${normalizeServerUrl(serverUrl)}${path}`;
+  const base = normalizeServerUrl(serverUrl);
+  if (!base) {
+    const err = new Error('Missing Jellyfin serverUrl');
+    err.status = 400;
+    throw err;
+  }
+  const url = `${base}${path}`;
   const authHeader = buildAuthHeader(token);
   const headers = {
     Authorization: authHeader,
