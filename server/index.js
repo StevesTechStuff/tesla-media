@@ -15,6 +15,7 @@ const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const app = express();
+app.disable('x-powered-by');
 app.use(cors());
 app.use(express.json());
 
@@ -121,16 +122,26 @@ async function updateYtDlpBackground() {
 setTimeout(updateYtDlpBackground, 5000);
 setInterval(updateYtDlpBackground, 24 * 60 * 60 * 1000);
 
-// Serve built frontend in production (cache hashed assets for fast Tesla reloads)
+// Serve built frontend in production (cache hashed assets for fast Tesla reloads, never cache index.html)
 const clientDist = path.resolve(__dirname, '../client/dist');
 if (fs.existsSync(clientDist)) {
   app.use(
     '/assets',
     express.static(path.join(clientDist, 'assets'), { maxAge: '30d', immutable: true })
   );
-  app.use(express.static(clientDist, { maxAge: '1h' }));
+  app.use(
+    express.static(clientDist, {
+      maxAge: '1h',
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.html')) {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        }
+      },
+    })
+  );
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api/') || req.path.startsWith('/ws/')) return next();
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.sendFile(path.join(clientDist, 'index.html'));
   });
 }

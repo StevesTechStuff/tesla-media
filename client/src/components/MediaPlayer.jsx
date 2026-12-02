@@ -132,6 +132,11 @@ export default function MediaPlayer({
     }
   }, []);
 
+  // Reset fallback flag when user explicitly changes Canvas Decoder setting
+  useEffect(() => {
+    setForceMpeg1(false);
+  }, [settings.canvasCodec]);
+
   // Fetch Jellyfin audio & subtitle tracks when playing a Jellyfin video
   useEffect(() => {
     setAudioTracks([]);
