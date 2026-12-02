@@ -318,15 +318,27 @@ export default function MediaPlayer({
           onEnded: () => {
             if (!destroyed) handleEnded();
           },
-          onError: (msg) => {
+          onDecoderError: (msg) => {
             if (destroyed) return;
-            // If WebCodecs fails in this browser, automatically fall back to JSMpeg
-            if (settings.canvasCodec === 'auto' && !forceMpeg1 && !msg?.includes('disconnected')) {
-              console.warn('[WebCodecs] Falling back to JSMpeg:', msg);
+            // True client-side WebCodecs decoder failure -> fall back to JSMpeg once
+            if (settings.canvasCodec === 'auto' && !forceMpeg1) {
+              console.warn('[WebCodecs] Decoder unsupported/failed, falling back to JSMpeg:', msg);
               setForceMpeg1(true);
               return;
             }
-            triggerAutoReconnect(msg || 'WebCodecs stream disconnected.');
+            setIsLoading(false);
+            setError(msg || 'WebCodecs H.264 decoder failed.');
+          },
+          onError: (msg) => {
+            if (destroyed) return;
+            // Never blame WebCodecs for server/network errors; stop looping on fatal server errors
+            if (/bot check|unavailable|Private video|Missing/i.test(msg || '')) {
+              setReconnectAttempt(0);
+              setIsLoading(false);
+              setError(msg);
+              return;
+            }
+            triggerAutoReconnect(msg || 'Stream disconnected.');
           },
         });
         webcodecsRef.current = wcPlayer;
@@ -424,6 +436,12 @@ export default function MediaPlayer({
           if (ev.code === 1000 && ev.reason === 'EOF') {
             handleEnded();
           } else if (ev.code !== 1000 && ev.code !== 1005) {
+            if (/bot check|unavailable|Private video|Missing/i.test(ev.reason || '')) {
+              setReconnectAttempt(0);
+              setIsLoading(false);
+              setError(ev.reason);
+              return;
+            }
             triggerAutoReconnect(ev.reason || 'Stream disconnected.');
           }
         });
@@ -448,13 +466,10 @@ export default function MediaPlayer({
       }
       if (player) {
         try {
-          // Explicitly close JSMpeg's WebAudio AudioContext so scheduled audio nodes
-          // can NEVER keep playing and overlap with a reconnected stream!
+          // Stop queued WebAudio nodes and let JSMpeg.Player.destroy() cleanly close
+          // and reset WebAudioOut.CachedContext without leaving a stale closed context.
           player.pause?.();
           player.audioOut?.stop?.();
-          if (player.audioOut?.context && player.audioOut.context.state !== 'closed') {
-            player.audioOut.context.close().catch(() => {});
-          }
           player.destroy();
         } catch {
           // ignore

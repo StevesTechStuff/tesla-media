@@ -12,14 +12,25 @@ export function supportsWebCodecs() {
   );
 }
 
+const DECODER_CANDIDATES = [
+  { codec: 'avc1.42E028', hardwareAcceleration: 'no-preference', optimizeForLatency: true },
+  { codec: 'avc1.42E028', hardwareAcceleration: 'prefer-software', optimizeForLatency: true },
+  { codec: 'avc1.42001f', hardwareAcceleration: 'no-preference', optimizeForLatency: true },
+  { codec: 'avc1.42001f', hardwareAcceleration: 'prefer-software', optimizeForLatency: true },
+];
+
 export class WebCodecsPlayer {
-  constructor(wsUrl, { canvas, volume = 1, onReady, onEnded, onError, onOpen, onData } = {}) {
+  constructor(
+    wsUrl,
+    { canvas, volume = 1, onReady, onEnded, onError, onDecoderError, onOpen, onData } = {}
+  ) {
     this.wsUrl = wsUrl;
     this.canvas = canvas;
     this.ctx = canvas ? canvas.getContext('2d', { alpha: false, desynchronized: true }) : null;
     this.onReady = onReady;
     this.onEnded = onEnded;
     this.onError = onError;
+    this.onDecoderError = onDecoderError;
     this.onOpen = onOpen;
     this.onData = onData;
 
@@ -27,17 +38,21 @@ export class WebCodecsPlayer {
     this.paused = false;
     this.readyFired = false;
     this.gotKeyframe = false;
+    this.decoderReady = false;
+    this.pendingVideoChunks = [];
 
     this.videoQueue = [];
     this.rafId = null;
+    this.lastDrawTimeMs = 0;
 
-    // Web Audio setup (single clean AudioContext, all nodes tracked for clean stop on destroy)
+    // Web Audio setup (single clean AudioContext, all nodes tracked for clean stop on flush/destroy)
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     this.audioCtx = new AudioCtx({ sampleRate: 44100 });
     this.gainNode = this.audioCtx.createGain();
     this.gainNode.gain.value = volume;
     this.gainNode.connect(this.audioCtx.destination);
     this.activeSources = new Set();
+    this.audioEpoch = 0;
     this.nextAudioTime = 0;
     this.audioStartCtxTime = null;
     this.firstAudioPtsSec = null;
@@ -52,33 +67,103 @@ export class WebCodecsPlayer {
     this.startRenderLoop();
   }
 
-  initVideoDecoder() {
-    this.videoDecoder = new window.VideoDecoder({
-      output: (frame) => {
-        if (this.destroyed) {
-          frame.close();
-          return;
+  async initVideoDecoder() {
+    try {
+      let chosenConfig = null;
+      if (typeof window.VideoDecoder?.isConfigSupported === 'function') {
+        for (const cfg of DECODER_CANDIDATES) {
+          try {
+            const support = await window.VideoDecoder.isConfigSupported(cfg);
+            if (support?.supported) {
+              chosenConfig = support.config || cfg;
+              break;
+            }
+          } catch {
+            // try next candidate
+          }
         }
-        while (this.videoQueue.length > 120) {
-          const old = this.videoQueue.shift();
-          old?.close();
-        }
-        this.videoQueue.push(frame);
-        if (!this.readyFired) {
-          this.readyFired = true;
-          this.onReady?.();
-        }
-      },
-      error: (err) => {
-        console.error('[WebCodecs VideoDecoder]', err);
-        if (!this.destroyed) this.onError?.(err.message || 'VideoDecoder error');
-      },
-    });
+      } else {
+        chosenConfig = DECODER_CANDIDATES[0];
+      }
 
-    this.videoDecoder.configure({
-      codec: 'avc1.42E028', // H.264 Baseline Profile Level 4.0
-      optimizeForLatency: true,
-    });
+      if (this.destroyed) return;
+      if (!chosenConfig) {
+        this.onDecoderError?.('H.264 WebCodecs decoder not supported in this browser');
+        return;
+      }
+
+      this.videoDecoder = new window.VideoDecoder({
+        output: (frame) => {
+          if (this.destroyed) {
+            frame.close();
+            return;
+          }
+          while (this.videoQueue.length > 120) {
+            const old = this.videoQueue.shift();
+            old?.close();
+          }
+          this.videoQueue.push(frame);
+          if (!this.readyFired) {
+            this.readyFired = true;
+            this.onReady?.();
+          }
+        },
+        error: (err) => {
+          console.error('[WebCodecs VideoDecoder]', err);
+          if (!this.destroyed) {
+            this.onDecoderError?.(err?.message || 'VideoDecoder error');
+          }
+        },
+      });
+
+      this.videoDecoder.configure(chosenConfig);
+      this.decoderReady = true;
+
+      // Flush any video chunks that arrived while isConfigSupported was resolving
+      if (this.pendingVideoChunks.length > 0) {
+        const queued = this.pendingVideoChunks;
+        this.pendingVideoChunks = [];
+        for (const c of queued) {
+          this.decodeVideoPacket(c.payload, c.isKey, c.ptsMs);
+        }
+      }
+    } catch (err) {
+      if (!this.destroyed) {
+        this.onDecoderError?.(err?.message || 'VideoDecoder init failed');
+      }
+    }
+  }
+
+  decodeVideoPacket(payload, isKey, ptsMs) {
+    if (!this.gotKeyframe) {
+      if (!isKey) return;
+      this.gotKeyframe = true;
+    }
+    if (this.videoDecoder && this.videoDecoder.state === 'configured') {
+      try {
+        this.videoDecoder.decode(
+          new window.EncodedVideoChunk({
+            type: isKey ? 'key' : 'delta',
+            timestamp: ptsMs * 1000,
+            data: payload,
+          })
+        );
+      } catch (e) {
+        console.error('[WebCodecs video decode]', e);
+      }
+    }
+  }
+
+  flushAudioSources() {
+    this.audioEpoch++;
+    for (const src of this.activeSources) {
+      try {
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {}
+    }
+    this.activeSources.clear();
   }
 
   enqueueAdtsFrame(adtsBytes, ptsMs) {
@@ -97,30 +182,39 @@ export class WebCodecsPlayer {
         off += b.length;
       }
       const batchPtsSec = this.adtsBatchPtsMs / 1000;
+      const epoch = this.audioEpoch;
       this.adtsBatch = [];
 
       // Serialize decodeAudioData calls in exact arrival order so chunks never overlap
       this.decodeChain = this.decodeChain
-        .then(() => this.decodeAndSchedule(merged.buffer, batchPtsSec))
+        .then(() => this.decodeAndSchedule(merged.buffer, batchPtsSec, epoch))
         .catch(() => {});
     }
   }
 
-  async decodeAndSchedule(arrayBuffer, ptsSec) {
-    if (this.destroyed || !this.audioCtx || this.audioCtx.state === 'closed') return;
+  async decodeAndSchedule(arrayBuffer, ptsSec, epoch) {
+    if (
+      this.destroyed ||
+      epoch !== this.audioEpoch ||
+      !this.audioCtx ||
+      this.audioCtx.state === 'closed'
+    ) {
+      return;
+    }
     let audioBuffer;
     try {
       audioBuffer = await this.audioCtx.decodeAudioData(arrayBuffer);
     } catch {
       return;
     }
-    if (this.destroyed || !this.audioCtx || this.audioCtx.state === 'closed') return;
-
-    const src = this.audioCtx.createBufferSource();
-    src.buffer = audioBuffer;
-    src.connect(this.gainNode);
-    this.activeSources.add(src);
-    src.onended = () => this.activeSources.delete(src);
+    if (
+      this.destroyed ||
+      epoch !== this.audioEpoch ||
+      !this.audioCtx ||
+      this.audioCtx.state === 'closed'
+    ) {
+      return;
+    }
 
     const now = this.audioCtx.currentTime;
     if (this.audioStartCtxTime === null) {
@@ -129,15 +223,24 @@ export class WebCodecsPlayer {
       this.audioStartCtxTime = this.nextAudioTime;
       this.firstAudioPtsSec = ptsSec;
     } else if (this.nextAudioTime < now + 0.01) {
-      // Minor mid-stream underrun: re-cushion gently by 150ms without big clock jump
-      const shift = now + 0.15 - this.nextAudioTime;
-      this.nextAudioTime = now + 0.15;
+      // Minor mid-stream underrun: re-cushion gently by 180ms without overlapping
+      const shift = now + 0.18 - this.nextAudioTime;
+      this.nextAudioTime = now + 0.18;
       this.audioStartCtxTime += shift;
-    } else if (this.nextAudioTime > now + 3.5) {
-      this.nextAudioTime = now + 0.5;
+    } else if (this.nextAudioTime > now + 3.0) {
+      // Burst after network lag: MUST stop all already-scheduled sources BEFORE resetting
+      // nextAudioTime backwards, otherwise old & new audio play simultaneously (double audio)!
+      this.flushAudioSources();
+      this.nextAudioTime = now + 0.25;
       this.audioStartCtxTime = this.nextAudioTime;
       this.firstAudioPtsSec = ptsSec;
     }
+
+    const src = this.audioCtx.createBufferSource();
+    src.buffer = audioBuffer;
+    src.connect(this.gainNode);
+    this.activeSources.add(src);
+    src.onended = () => this.activeSources.delete(src);
 
     src.start(this.nextAudioTime);
     this.nextAudioTime += audioBuffer.duration;
@@ -165,23 +268,13 @@ export class WebCodecsPlayer {
 
       if (type === 1) {
         const isKey = (flags & 1) === 1;
-        if (!this.gotKeyframe) {
-          if (!isKey) return;
-          this.gotKeyframe = true;
-        }
-        if (this.videoDecoder && this.videoDecoder.state === 'configured') {
-          try {
-            this.videoDecoder.decode(
-              new window.EncodedVideoChunk({
-                type: isKey ? 'key' : 'delta',
-                timestamp: ptsMs * 1000,
-                data: payload,
-              })
-            );
-          } catch (e) {
-            console.error('[WebCodecs video decode]', e);
+        if (!this.decoderReady) {
+          if (this.pendingVideoChunks.length < 60) {
+            this.pendingVideoChunks.push({ payload, isKey, ptsMs });
           }
+          return;
         }
+        this.decodeVideoPacket(payload, isKey, ptsMs);
       } else if (type === 2) {
         this.enqueueAdtsFrame(payload, ptsMs);
       }
@@ -200,7 +293,7 @@ export class WebCodecsPlayer {
   }
 
   startRenderLoop() {
-    const tick = () => {
+    const tick = (nowMs) => {
       if (this.destroyed) return;
       this.rafId = requestAnimationFrame(tick);
       if (this.paused || !this.videoQueue.length || !this.ctx || !this.canvas) return;
@@ -223,8 +316,10 @@ export class WebCodecsPlayer {
             break;
           }
         }
-      } else {
+      } else if (nowMs - this.lastDrawTimeMs >= 32) {
+        // Audio context suspended (awaiting user gesture): pace video smoothly at ~30fps
         frameToDraw = this.videoQueue.shift();
+        this.lastDrawTimeMs = nowMs;
       }
 
       if (frameToDraw) {
@@ -275,19 +370,15 @@ export class WebCodecsPlayer {
     if (this.destroyed) return;
     this.destroyed = true;
     if (this.rafId) cancelAnimationFrame(this.rafId);
+    this.pendingVideoChunks = [];
     for (const f of this.videoQueue) {
       try {
         f.close();
       } catch {}
     }
     this.videoQueue = [];
-    for (const src of this.activeSources) {
-      try {
-        src.stop();
-        src.disconnect();
-      } catch {}
-    }
-    this.activeSources.clear();
+    this.flushAudioSources();
+    this.adtsBatch = [];
     try {
       this.ws?.close();
     } catch {}

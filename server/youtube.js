@@ -638,6 +638,108 @@ router.get('/resolve', async (req, res) => {
   }
 });
 
+const resolvedHlsCache = new Map(); // key: `${videoId}:${height}` -> { videoUrl, audioUrl, expiresAt }
+const inFlightHlsResolves = new Map(); // deduplicate concurrent yt-dlp calls
+
+export function invalidateYoutubeStreamCache(videoId) {
+  if (!videoId) return;
+  for (const key of resolvedHlsCache.keys()) {
+    if (key.startsWith(`${videoId}:`)) resolvedHlsCache.delete(key);
+  }
+}
+
+function parseUrlExpiryMs(url) {
+  const m = String(url || '').match(/[/?&]expire[=/](\d{9,12})/);
+  if (m) {
+    // Refresh 10 minutes before actual expiry
+    return Number(m[1]) * 1000 - 10 * 60 * 1000;
+  }
+  return Date.now() + 2 * 60 * 60 * 1000;
+}
+
+/**
+ * Resolves direct YouTube HLS (m3u8) video+audio manifest URLs with a single yt-dlp -g call
+ * and caches them in memory until expiry so seeks, reconnects, and speed changes cost 0 yt-dlp calls
+ * and never trigger YouTube bot-check rate limits.
+ */
+export async function resolveYoutubeHlsUrls(videoIdOrUrl, quality = '720p') {
+  const videoId = extractYoutubeId(videoIdOrUrl) || videoIdOrUrl;
+  const height = quality === '1080p' ? 1080 : quality === '480p' ? 480 : 720;
+  const cacheKey = `${videoId}:${height}`;
+
+  const cached = resolvedHlsCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { videoUrl: cached.videoUrl, audioUrl: cached.audioUrl };
+  }
+
+  if (inFlightHlsResolves.has(cacheKey)) {
+    return inFlightHlsResolves.get(cacheKey);
+  }
+
+  const work = (async () => {
+    const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const cacheDir = path.join(DATA_DIR, 'yt-dlp-cache');
+    const formatSelector =
+      `bestvideo[height<=${height}][vcodec^=avc1][protocol=m3u8_native]+bestaudio[protocol=m3u8_native]/` +
+      `bestvideo[height<=${height}][protocol=m3u8_native]+bestaudio[protocol=m3u8_native]/` +
+      `best[height<=${height}][protocol=m3u8_native]/` +
+      `best[protocol=m3u8_native]`;
+    const args = [
+      '--js-runtimes', 'node',
+      '--cache-dir', cacheDir,
+      '--no-warnings',
+      '--no-playlist',
+      '-f', formatSelector,
+      '-g',
+    ];
+    if (process.env.YT_COOKIES_FILE) {
+      args.push('--cookies', process.env.YT_COOKIES_FILE);
+    }
+    args.push(watchUrl);
+
+    try {
+      const { stdout } = await execFileAsync(getYtDlpPath(), args, { timeout: 25000 });
+      const urls = stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s.startsWith('http'));
+      if (urls.length === 0) return null;
+
+      const result = {
+        videoUrl: urls[0],
+        audioUrl: urls[1] || null,
+        expiresAt: Math.min(
+          parseUrlExpiryMs(urls[0]),
+          urls[1] ? parseUrlExpiryMs(urls[1]) : Infinity
+        ),
+      };
+
+      // Cap cache at 200 entries
+      if (resolvedHlsCache.size >= 200) {
+        const oldestKey = resolvedHlsCache.keys().next().value;
+        resolvedHlsCache.delete(oldestKey);
+      }
+      resolvedHlsCache.set(cacheKey, result);
+      return { videoUrl: result.videoUrl, audioUrl: result.audioUrl };
+    } catch (err) {
+      const msg = String(err.stderr || err.message || '');
+      if (/confirm you.*not a bot/i.test(msg)) {
+        throw new Error('YouTube bot check triggered — wait a minute or configure YT_COOKIES_FILE');
+      }
+      if (/Video unavailable|Private video|Sign in to confirm your age/i.test(msg)) {
+        throw new Error(msg.split(/\r?\n/).find((l) => /ERROR:/i.test(l)) || 'YouTube video unavailable');
+      }
+      // No m3u8_native format available for this video — caller can fall back to yt-dlp pipe
+      return null;
+    } finally {
+      inFlightHlsResolves.delete(cacheKey);
+    }
+  })();
+
+  inFlightHlsResolves.set(cacheKey, work);
+  return work;
+}
+
 export async function resolveYoutubeStream(videoIdOrUrl, quality = '720p', { preferMuxed = false } = {}) {
   const videoId = extractYoutubeId(videoIdOrUrl) || videoIdOrUrl;
   const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
