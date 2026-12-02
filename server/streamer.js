@@ -173,6 +173,7 @@ export function attachStreamWebSocket(httpServer) {
 
     let ffmpeg = null;
     let ytdlp = null;
+    let ytdlpAudio = null;
     let closed = false;
     let isAlive = true;
 
@@ -233,6 +234,7 @@ export function attachStreamWebSocket(httpServer) {
         if (setForIp.size === 0) streamsByIp.delete(clientIp);
       }
       killProc(ytdlp);
+      killProc(ytdlpAudio);
       killProc(ffmpeg);
     };
 
@@ -264,6 +266,7 @@ export function attachStreamWebSocket(httpServer) {
         '-analyzeduration', '3000000',
       ];
       let usePipeInput = false;
+      let useDualPipe = false;
 
       if (source === 'jellyfin') {
         const serverUrl = urlObj.searchParams.get('serverUrl');
@@ -321,8 +324,57 @@ export function attachStreamWebSocket(httpServer) {
 
           if (isLive) {
             ytArgs.push('-f', `best[height<=${profile.height}]/best`, '-o', '-', watchUrl);
+            ytdlp = spawn(getYtDlpPath(), ytArgs, {
+              stdio: ['ignore', 'pipe', 'pipe'],
+              detached: true,
+            });
+            ytdlp.stderr.on('data', (d) => {
+              const msg = d.toString().trim();
+              if (msg) console.error('[yt-dlp]', msg);
+            });
+            args.push(...paceArgs);
+            args.push('-i', 'pipe:0');
+          } else if (start === 0) {
+            // Dual native yt-dlp pipes (video -> pipe:0, audio -> pipe:4) bypasses
+            // YouTube's --download-sections ffmpeg throttling (2.5x+ speed instead of 0.84x!)
+            useDualPipe = true;
+            const vidArgs = [
+              ...ytArgs,
+              '-f',
+              `bestvideo[height<=${profile.height}][vcodec^=avc1]/bestvideo[height<=${profile.height}]/best[height<=${profile.height}]/best`,
+              '-o',
+              '-',
+              watchUrl,
+            ];
+            const audArgs = [
+              ...ytArgs,
+              '-f',
+              'bestaudio[ext=m4a]/bestaudio',
+              '-o',
+              '-',
+              watchUrl,
+            ];
+            ytdlp = spawn(getYtDlpPath(), vidArgs, {
+              stdio: ['ignore', 'pipe', 'pipe'],
+              detached: true,
+            });
+            ytdlpAudio = spawn(getYtDlpPath(), audArgs, {
+              stdio: ['ignore', 'pipe', 'pipe'],
+              detached: true,
+            });
+            ytdlp.stderr.on('data', (d) => {
+              const msg = d.toString().trim();
+              if (msg) console.error('[yt-dlp-v]', msg);
+            });
+            ytdlpAudio.stderr.on('data', (d) => {
+              const msg = d.toString().trim();
+              if (msg) console.error('[yt-dlp-a]', msg);
+            });
+            args.push(...paceArgs, '-i', 'pipe:0', ...paceArgs, '-i', 'pipe:4');
           } else {
+            // Seeking (start > 0): use --download-sections with -N 4 concurrent fragments
             ytArgs.push(
+              '-N', '4',
               '-f',
               `bestvideo[height<=${profile.height}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=${profile.height}]+bestaudio/best[height<=${profile.height}]/best`,
               '--download-sections',
@@ -331,19 +383,17 @@ export function attachStreamWebSocket(httpServer) {
               '-',
               watchUrl
             );
+            ytdlp = spawn(getYtDlpPath(), ytArgs, {
+              stdio: ['ignore', 'pipe', 'pipe'],
+              detached: true,
+            });
+            ytdlp.stderr.on('data', (d) => {
+              const msg = d.toString().trim();
+              if (msg) console.error('[yt-dlp]', msg);
+            });
+            args.push(...paceArgs);
+            args.push('-i', 'pipe:0');
           }
-
-          ytdlp = spawn(getYtDlpPath(), ytArgs, {
-            stdio: ['ignore', 'pipe', 'pipe'],
-            detached: true,
-          });
-          ytdlp.stderr.on('data', (d) => {
-            const msg = d.toString().trim();
-            if (msg) console.error('[yt-dlp]', msg);
-          });
-
-          args.push(...paceArgs);
-          args.push('-i', 'pipe:0');
         } else {
           const resolved = await resolveYoutubeStream(videoId, quality);
           const live = isLive || resolved.isLive;
@@ -374,6 +424,8 @@ export function attachStreamWebSocket(httpServer) {
         speed !== 1
           ? `aresample=async=1000:min_hard_comp=0.100:first_pts=0,atempo=${speed}`
           : 'aresample=async=1000:min_hard_comp=0.100:first_pts=0';
+
+      const audioMap = useDualPipe ? '1:a:0?' : '0:a:0?';
 
       if (mediaType === 'Audio') {
         args.push(
@@ -410,7 +462,7 @@ export function attachStreamWebSocket(httpServer) {
           '-x264-params', 'repeat-headers=1',
           '-f', 'h264',
           'pipe:1',
-          '-map', '0:a:0?',
+          '-map', audioMap,
           '-c:a', 'aac',
           '-af', af,
           '-ar', '44100',
@@ -424,7 +476,7 @@ export function attachStreamWebSocket(httpServer) {
         args.push(
           '-threads', '0',
           '-map', '0:v:0',
-          '-map', '0:a:0?',
+          '-map', audioMap,
           '-f', 'mpegts',
           '-codec:v', 'mpeg1video',
           '-vf', vf,
@@ -447,9 +499,14 @@ export function attachStreamWebSocket(httpServer) {
         );
       }
 
-      const stdio = useH264
-        ? [usePipeInput ? 'pipe' : 'ignore', 'pipe', 'pipe', 'pipe']
-        : [usePipeInput ? 'pipe' : 'ignore', 'pipe', 'pipe'];
+      // stdio slots: 0=stdin(vid), 1=stdout(vid out), 2=stderr, 3=audio out(h264), 4=audio in(dual yt-dlp)
+      const stdio = [
+        usePipeInput ? 'pipe' : 'ignore',
+        'pipe',
+        'pipe',
+        useH264 ? 'pipe' : 'ignore',
+        useDualPipe ? 'pipe' : 'ignore',
+      ];
 
       ffmpeg = spawn('ffmpeg', args, { stdio, detached: true });
 
@@ -458,6 +515,11 @@ export function attachStreamWebSocket(httpServer) {
         ffmpeg.stdin.on('error', () => {});
         ytdlp.on('error', (err) => console.error('[yt-dlp error]', err.message));
       }
+      if (useDualPipe && ytdlpAudio && ffmpeg.stdio[4]) {
+        ytdlpAudio.stdout.pipe(ffmpeg.stdio[4]);
+        ffmpeg.stdio[4].on('error', () => {});
+        ytdlpAudio.on('error', (err) => console.error('[yt-dlp-a error]', err.message));
+      }
 
       // Control messages from client (pause/resume entire process groups cleanly)
       ws.on('message', (raw) => {
@@ -465,9 +527,11 @@ export function attachStreamWebSocket(httpServer) {
           const msg = JSON.parse(raw.toString());
           if (msg.type === 'pause') {
             signalGroup(ytdlp, 'SIGSTOP');
+            signalGroup(ytdlpAudio, 'SIGSTOP');
             signalGroup(ffmpeg, 'SIGSTOP');
           } else if (msg.type === 'resume') {
             signalGroup(ytdlp, 'SIGCONT');
+            signalGroup(ytdlpAudio, 'SIGCONT');
             signalGroup(ffmpeg, 'SIGCONT');
           }
         } catch {
@@ -516,6 +580,7 @@ export function attachStreamWebSocket(httpServer) {
 
       ffmpeg.on('close', (code) => {
         killProc(ytdlp);
+        killProc(ytdlpAudio);
         if (code !== 0 && !closed) {
           console.error(`[ffmpeg exit ${code}]`, stderrTail.trim());
         }

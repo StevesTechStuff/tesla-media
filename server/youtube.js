@@ -5,7 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Innertube, Log } from 'youtubei.js';
+import { Agent, setGlobalDispatcher } from 'undici';
 
+// YouTube responses can exceed undici's default 16KB header limit (UND_ERR_HEADERS_OVERFLOW)
+setGlobalDispatcher(new Agent({ maxHeaderSize: 65536 }));
 Log.setLevel(Log.Level.NONE);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -20,7 +23,7 @@ const router = express.Router();
 let publicInnertube = null;
 async function getPublicInnertube() {
   if (!publicInnertube) {
-    publicInnertube = await Innertube.create();
+    publicInnertube = await Innertube.create({ retrieve_player: false });
   }
   return publicInnertube;
 }
@@ -121,7 +124,7 @@ async function getUserSession(sessionId, { createIfMissing = false } = {}) {
     return null;
   }
 
-  const yt = await Innertube.create();
+  const yt = await Innertube.create({ retrieve_player: false });
   const authState = emptyAuthState();
   yt.session.on('update-credentials', ({ credentials }) => {
     saveCredentials(sessionId, credentials);

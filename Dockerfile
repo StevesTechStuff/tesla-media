@@ -22,6 +22,7 @@ COPY server/ ./server/
 COPY --from=client-builder /app/client/dist ./client/dist
 
 ENV NODE_ENV=production
+ENV NODE_OPTIONS=--max-http-header-size=65536
 ENV PORT=3001
 EXPOSE 3001
 

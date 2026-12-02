@@ -448,6 +448,13 @@ export default function MediaPlayer({
       }
       if (player) {
         try {
+          // Explicitly close JSMpeg's WebAudio AudioContext so scheduled audio nodes
+          // can NEVER keep playing and overlap with a reconnected stream!
+          player.pause?.();
+          player.audioOut?.stop?.();
+          if (player.audioOut?.context && player.audioOut.context.state !== 'closed') {
+            player.audioOut.context.close().catch(() => {});
+          }
           player.destroy();
         } catch {
           // ignore
