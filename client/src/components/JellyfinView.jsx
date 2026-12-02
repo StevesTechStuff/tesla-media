@@ -88,6 +88,7 @@ export default function JellyfinView({ auth, onAuthChange, onPlayQueue, refreshK
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [browseError, setBrowseError] = useState('');
 
   // Drill-down stack: [{ title, kind, id, itemType, items }]
   const [stack, setStack] = useState([]);
@@ -146,21 +147,28 @@ export default function JellyfinView({ auth, onAuthChange, onPlayQueue, refreshK
   const loadHome = useCallback(async () => {
     if (!auth) return;
     setLoading(true);
+    setBrowseError('');
     try {
-      const [vRes, rRes, nRes, lRes, pRes] = await Promise.all([
+      const results = await Promise.allSettled([
         api.jfViews(auth),
         api.jfResume(auth),
         api.jfNextUp(auth),
         api.jfLatest(auth),
         api.jfPlaylists(auth),
       ]);
-      setViews(vRes.Items || []);
-      setResumeItems(rRes.Items || []);
-      setNextUpItems(nRes.Items || []);
-      setLatestItems(lRes.Items || []);
-      setPlaylists(pRes.Items || []);
+      const [vRes, rRes, nRes, lRes, pRes] = results;
+      if (vRes.status === 'fulfilled') setViews(vRes.value.Items || []);
+      if (rRes.status === 'fulfilled') setResumeItems(rRes.value.Items || []);
+      if (nRes.status === 'fulfilled') setNextUpItems(nRes.value.Items || []);
+      if (lRes.status === 'fulfilled') setLatestItems(lRes.value.Items || []);
+      if (pRes.status === 'fulfilled') setPlaylists(pRes.value.Items || []);
+
+      if (results.every((r) => r.status === 'rejected')) {
+        const firstErr = results.find((r) => r.status === 'rejected')?.reason;
+        setBrowseError(firstErr?.message || 'Could not reach Jellyfin server.');
+      }
     } catch (err) {
-      console.error('Jellyfin load error:', err);
+      setBrowseError(err.message || 'Could not reach Jellyfin server.');
     } finally {
       setLoading(false);
     }
@@ -180,8 +188,25 @@ export default function JellyfinView({ auth, onAuthChange, onPlayQueue, refreshK
         if (top.type === 'Playlist') {
           const res = await api.jfPlaylistItems(auth, top.id);
           children = res.Items || [];
+        } else if (top.type === 'Series') {
+          const res = await api.jfSeasons(auth, top.id);
+          children = res.Items || [];
         } else if (top.type === 'Season' && top.seriesId) {
           const res = await api.jfEpisodes(auth, top.seriesId, top.id);
+          children = res.Items || [];
+        } else if (top.type === 'MusicArtist') {
+          const res = await api.jfItems(auth, {
+            artistIds: top.id,
+            includeItemTypes: 'MusicAlbum',
+            recursive: 'true',
+            sortBy: 'ProductionYear,SortName',
+          });
+          children = res.Items || [];
+        } else if (top.collectionType === 'livetv') {
+          const res = await api.jfLiveTvChannels(auth);
+          children = res.Items || [];
+        } else if (top.collectionType === 'playlists') {
+          const res = await api.jfPlaylists(auth);
           children = res.Items || [];
         } else {
           const res = await api.jfItems(auth, {
@@ -234,6 +259,7 @@ export default function JellyfinView({ auth, onAuthChange, onPlayQueue, refreshK
   const loadSectionData = async (sec) => {
     setSection(sec);
     setStack([]);
+    setBrowseError('');
     if (!auth) return;
     setLoading(true);
     try {
@@ -254,6 +280,8 @@ export default function JellyfinView({ auth, onAuthChange, onPlayQueue, refreshK
       } else if (sec === 'home') {
         await loadHome();
       }
+    } catch (err) {
+      setBrowseError(err.message || 'Failed to load Jellyfin section.');
     } finally {
       setLoading(false);
     }
@@ -264,6 +292,7 @@ export default function JellyfinView({ auth, onAuthChange, onPlayQueue, refreshK
     if (!searchQuery.trim() || !auth) return;
     setSection('search');
     setStack([]);
+    setBrowseError('');
     setLoading(true);
     try {
       const res = await api.jfItems(auth, {
@@ -272,6 +301,8 @@ export default function JellyfinView({ auth, onAuthChange, onPlayQueue, refreshK
         limit: 80,
       });
       setSearchResults(res.Items || []);
+    } catch (err) {
+      setBrowseError(err.message || 'Jellyfin search failed.');
     } finally {
       setLoading(false);
     }
@@ -280,6 +311,7 @@ export default function JellyfinView({ auth, onAuthChange, onPlayQueue, refreshK
   // Open any container (Library, Playlist, Series, Season, BoxSet, Album, Artist, Folder)
   const openContainer = async (item) => {
     setLoading(true);
+    setBrowseError('');
     try {
       let children = [];
       if (item.Type === 'Playlist') {
@@ -326,6 +358,8 @@ export default function JellyfinView({ auth, onAuthChange, onPlayQueue, refreshK
           items: children,
         },
       ]);
+    } catch (err) {
+      setBrowseError(err.message || `Failed to open ${item.Name}.`);
     } finally {
       setLoading(false);
     }
@@ -615,6 +649,19 @@ export default function JellyfinView({ auth, onAuthChange, onPlayQueue, refreshK
           </button>
         </form>
       </div>
+
+      {/* Error Banner */}
+      {browseError && (
+        <div className="p-4 rounded-xl bg-red-950/60 border border-red-700/60 text-red-300 text-sm flex items-center justify-between gap-3">
+          <span>{browseError}</span>
+          <button
+            onClick={() => loadHome()}
+            className="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Loading Indicator */}
       {loading && (
