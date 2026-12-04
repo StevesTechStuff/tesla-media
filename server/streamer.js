@@ -117,31 +117,76 @@ function createH264Splitter(fps, onFrame) {
 }
 
 /**
- * Splits raw ADTS AAC byte stream into individual 1024-sample AAC frames.
+ * Splits raw Ogg/Opus byte stream from FFmpeg into individual 20ms Opus audio packets,
+ * skipping the initial OpusHead / OpusTags header packets.
  */
-function createAdtsSplitter(onFrame) {
+function createOggOpusSplitter(onPacket) {
   let buf = Buffer.alloc(0);
-  let frameIndex = 0;
+  let pending = [];
+  let packetIndex = 0;
 
   return (chunk) => {
     buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
     let offset = 0;
-    while (offset + 7 <= buf.length) {
-      if (buf[offset] !== 0xff || (buf[offset + 1] & 0xf0) !== 0xf0) {
-        offset++;
+
+    while (offset + 27 <= buf.length) {
+      // Sync to 'OggS' magic
+      if (
+        buf[offset] !== 0x4f ||
+        buf[offset + 1] !== 0x67 ||
+        buf[offset + 2] !== 0x67 ||
+        buf[offset + 3] !== 0x53
+      ) {
+        const nextMagic = buf.indexOf('OggS', offset + 1);
+        if (nextMagic === -1) {
+          offset = Math.max(0, buf.length - 3);
+          break;
+        }
+        offset = nextMagic;
         continue;
       }
-      const frameLen =
-        ((buf[offset + 3] & 0x03) << 11) |
-        (buf[offset + 4] << 3) |
-        ((buf[offset + 5] & 0xe0) >> 5);
-      if (frameLen < 7 || offset + frameLen > buf.length) break;
 
-      const frame = buf.subarray(offset, offset + frameLen);
-      const ptsMs = Math.round((frameIndex++ * 1024 * 1000) / 44100);
-      onFrame(frame, ptsMs);
-      offset += frameLen;
+      const numSegments = buf[offset + 26];
+      const headerSize = 27 + numSegments;
+      if (offset + headerSize > buf.length) break;
+
+      let bodySize = 0;
+      for (let i = 0; i < numSegments; i++) {
+        bodySize += buf[offset + 27 + i];
+      }
+      const pageSize = headerSize + bodySize;
+      if (offset + pageSize > buf.length) break;
+
+      let bodyPos = offset + headerSize;
+      for (let i = 0; i < numSegments; i++) {
+        const segLen = buf[offset + 27 + i];
+        if (segLen > 0) {
+          pending.push(buf.subarray(bodyPos, bodyPos + segLen));
+          bodyPos += segLen;
+        }
+        // Any segment < 255 bytes marks the end of the current Ogg packet
+        if (segLen < 255) {
+          const pkt = pending.length === 1 ? pending[0] : Buffer.concat(pending);
+          pending = [];
+          if (pkt.length > 0) {
+            // Skip OpusHead and OpusTags header packets
+            const isHeader =
+              pkt.length >= 8 &&
+              ((pkt[0] === 0x4f && pkt[1] === 0x70 && pkt[2] === 0x75 && pkt[3] === 0x73 &&
+                pkt[4] === 0x48 && pkt[5] === 0x65 && pkt[6] === 0x61 && pkt[7] === 0x64) ||
+               (pkt[0] === 0x4f && pkt[1] === 0x70 && pkt[2] === 0x75 && pkt[3] === 0x73 &&
+                pkt[4] === 0x54 && pkt[5] === 0x61 && pkt[6] === 0x67 && pkt[7] === 0x73));
+            if (!isHeader) {
+              const ptsMs = packetIndex++ * 20;
+              onPacket(pkt, ptsMs);
+            }
+          }
+        }
+      }
+
+      offset += pageSize;
     }
+
     buf = offset > 0 ? buf.subarray(offset) : buf;
   };
 }
@@ -430,15 +475,14 @@ export function attachStreamWebSocket(httpServer) {
           'pipe:1'
         );
       } else if (useH264) {
-        // WebCodecs H.264 Canvas mode:
-        // fd 1 -> H.264 Annex-B (baseline, no B-frames, repeat-headers=1)
-        // fd 3 -> ADTS AAC stereo 44.1kHz
+        // WebCodecs H.264 + Opus Canvas mode:
+        // fd 1 -> Single-slice H.264 Annex-B (sliced-threads=0:slices=1 so 1 frame = 1 NAL!)
+        // fd 3 -> Ogg/Opus stereo 48kHz (20ms packets, zero priming drift)
         args.push(
-          '-threads', '0',
+          '-threads', '4',
           '-map', '0:v:0',
           '-c:v', 'libx264',
           '-preset', 'veryfast',
-          '-tune', 'zerolatency',
           '-profile:v', 'baseline',
           '-level', '4.0',
           '-pix_fmt', 'yuv420p',
@@ -450,16 +494,20 @@ export function attachStreamWebSocket(httpServer) {
           '-b:v', profile.vBitrate,
           '-maxrate', profile.maxRate,
           '-bufsize', profile.bufSize,
-          '-x264-params', 'repeat-headers=1',
+          '-x264-params', 'repeat-headers=1:sliced-threads=0:slices=1:rc-lookahead=0:sync-lookahead=0',
           '-f', 'h264',
           'pipe:1',
           '-map', audioMap,
-          '-c:a', 'aac',
+          '-c:a', 'libopus',
           '-af', af,
-          '-ar', '44100',
+          '-ar', '48000',
           '-ac', '2',
-          '-b:a', profile.aBitrate,
-          '-f', 'adts',
+          '-b:a', '96k',
+          '-frame_duration', '20',
+          '-application', 'audio',
+          '-page_duration', '20000',
+          '-flush_packets', '1',
+          '-f', 'ogg',
           'pipe:3'
         );
       } else {
@@ -543,12 +591,12 @@ export function attachStreamWebSocket(httpServer) {
         const pushH264 = createH264Splitter(profile.fps, (au, isKey, ptsMs) => {
           sendWithBackpressure(makePacket(1, isKey ? 1 : 0, ptsMs, au), ffmpeg.stdout);
         });
-        const pushAdts = createAdtsSplitter((adtsFrame, ptsMs) => {
-          sendWithBackpressure(makePacket(2, 0, ptsMs, adtsFrame), ffmpeg.stdio[3]);
+        const pushOpus = createOggOpusSplitter((opusPkt, ptsMs) => {
+          sendWithBackpressure(makePacket(2, 0, ptsMs, opusPkt), ffmpeg.stdio[3]);
         });
         ffmpeg.stdout.on('data', pushH264);
         if (ffmpeg.stdio[3]) {
-          ffmpeg.stdio[3].on('data', pushAdts);
+          ffmpeg.stdio[3].on('data', pushOpus);
         }
       } else {
         ffmpeg.stdout.on('data', (chunk) => {

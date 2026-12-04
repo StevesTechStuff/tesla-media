@@ -1,23 +1,133 @@
 /**
- * Hardware-accelerated H.264 + AAC Canvas Player powered by WebCodecs VideoDecoder + Web Audio API.
- * Uses AudioContext.decodeAudioData() on batched ADTS AAC frames so it works on 100% of Chromium/Tesla
- * builds (no AudioDecoder AAC codec dependency), with zero <video> elements.
+ * Hardware-accelerated H.264 + Opus Canvas Player powered by:
+ * - WebCodecs VideoDecoder (single-slice H.264 Annex-B -> HTML5 <canvas>)
+ * - WebCodecs AudioDecoder (stateful 48kHz stereo Opus -> Float32 PCM)
+ * - Single continuous AudioWorkletNode circular ring buffer (100% impossible to overlap/double-audio)
  */
 
 export function supportsWebCodecs() {
   return (
     typeof window !== 'undefined' &&
     typeof window.VideoDecoder !== 'undefined' &&
-    typeof window.EncodedVideoChunk !== 'undefined'
+    typeof window.EncodedVideoChunk !== 'undefined' &&
+    typeof window.AudioDecoder !== 'undefined' &&
+    typeof window.EncodedAudioChunk !== 'undefined' &&
+    typeof window.AudioWorkletNode !== 'undefined'
   );
 }
 
-const DECODER_CANDIDATES = [
+const VIDEO_DECODER_CANDIDATES = [
   { codec: 'avc1.42E028', hardwareAcceleration: 'no-preference', optimizeForLatency: true },
   { codec: 'avc1.42E028', hardwareAcceleration: 'prefer-software', optimizeForLatency: true },
   { codec: 'avc1.42001f', hardwareAcceleration: 'no-preference', optimizeForLatency: true },
   { codec: 'avc1.42001f', hardwareAcceleration: 'prefer-software', optimizeForLatency: true },
 ];
+
+const AUDIO_WORKLET_CODE = `
+class TeslaRingBufferProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.capacity = 48000 * 4; // 4 seconds stereo @ 48kHz
+    this.left = new Float32Array(this.capacity);
+    this.right = new Float32Array(this.capacity);
+    this.readIdx = 0;
+    this.writeIdx = 0;
+    this.buffered = 0;
+    this.paused = false;
+    this.started = false;
+    this.prebufferSamples = Math.floor(48000 * 0.45); // 450ms LTE jitter cushion
+    this.rebufferSamples = Math.floor(48000 * 0.25);  // 250ms re-cushion after underrun
+    this.maxBufferedSamples = Math.floor(48000 * 2.2);
+    this.trimTargetSamples = Math.floor(48000 * 0.5);
+    this.timelineSamples = 0;
+    this.quantaCount = 0;
+
+    this.port.onmessage = (e) => {
+      const msg = e.data;
+      if (!msg) return;
+      if (msg.type === 'push') {
+        if (this.paused) return;
+        const l = msg.left;
+        const r = msg.right;
+        const len = l.length;
+        // If a burst pushes us over maxBufferedSamples, advance readIdx cleanly (zero overlap!)
+        if (this.buffered + len > this.maxBufferedSamples) {
+          const drop = Math.max(0, this.buffered + len - this.trimTargetSamples);
+          const actualDrop = Math.min(drop, this.buffered);
+          this.readIdx = (this.readIdx + actualDrop) % this.capacity;
+          this.buffered -= actualDrop;
+          this.timelineSamples += actualDrop;
+        }
+        const toWrite = Math.min(len, this.capacity - this.buffered);
+        for (let i = 0; i < toWrite; i++) {
+          this.left[this.writeIdx] = l[i];
+          this.right[this.writeIdx] = r[i];
+          this.writeIdx = (this.writeIdx + 1) % this.capacity;
+        }
+        this.buffered += toWrite;
+      } else if (msg.type === 'pause') {
+        this.paused = Boolean(msg.value);
+      } else if (msg.type === 'clear') {
+        this.readIdx = 0;
+        this.writeIdx = 0;
+        this.buffered = 0;
+        this.started = false;
+      }
+    };
+  }
+
+  process(_inputs, outputs) {
+    const out = outputs[0];
+    if (!out || out.length === 0) return true;
+    const outL = out[0];
+    const outR = out[1] || out[0];
+    const frames = outL.length;
+
+    if (this.paused) {
+      outL.fill(0);
+      if (outR !== outL) outR.fill(0);
+      return true;
+    }
+
+    if (!this.started) {
+      if (this.buffered >= this.prebufferSamples) {
+        this.started = true;
+      } else {
+        outL.fill(0);
+        if (outR !== outL) outR.fill(0);
+        return true;
+      }
+    }
+
+    if (this.buffered < frames) {
+      // Underrun: output silence and gently re-buffer before resuming (zero buzz/clicks)
+      outL.fill(0);
+      if (outR !== outL) outR.fill(0);
+      this.started = false;
+      this.prebufferSamples = this.rebufferSamples;
+      return true;
+    }
+
+    for (let i = 0; i < frames; i++) {
+      outL[i] = this.left[this.readIdx];
+      if (outR !== outL) outR[i] = this.right[this.readIdx];
+      this.readIdx = (this.readIdx + 1) % this.capacity;
+    }
+    this.buffered -= frames;
+    this.timelineSamples += frames;
+
+    if (++this.quantaCount >= 30) {
+      this.quantaCount = 0;
+      this.port.postMessage({
+        type: 'clock',
+        timelineSamples: this.timelineSamples,
+      });
+    }
+    return true;
+  }
+}
+registerProcessor('tesla-ring-buffer', TeslaRingBufferProcessor);
+`;
 
 export class WebCodecsPlayer {
   constructor(
@@ -38,45 +148,42 @@ export class WebCodecsPlayer {
     this.paused = false;
     this.readyFired = false;
     this.gotKeyframe = false;
-    this.decoderReady = false;
+    this.drewFirstFrame = false;
+
+    this.videoDecoderReady = false;
+    this.audioDecoderReady = false;
     this.pendingVideoChunks = [];
+    this.pendingAudioChunks = [];
 
     this.videoQueue = [];
     this.rafId = null;
     this.lastDrawTimeMs = 0;
 
-    // Web Audio setup (single clean AudioContext, all nodes tracked + GainNode swapped on flush)
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    this.audioCtx = new AudioCtx({ sampleRate: 44100 });
+    // AudioWorklet clock state (single source of truth for A/V sync)
     this.volume = Math.max(0, Math.min(1, volume));
-    this.gainNode = this.audioCtx.createGain();
-    this.gainNode.gain.value = this.volume;
-    this.gainNode.connect(this.audioCtx.destination);
-    this.activeSources = new Set();
-    this.audioEpoch = 0;
-    this.nextAudioTime = 0;
-    this.audioStartCtxTime = null;
+    this.sampleRate = 48000;
     this.firstAudioPtsSec = null;
+    this.workletClockSec = null;
+    this.workletClockUpdatedAtMs = 0;
+    this.workletNode = null;
+    this.audioCtx = null;
+    this.gainNode = null;
 
-    // Batch ADTS AAC frames (~8 frames = ~185ms) before calling decodeAudioData
-    this.adtsBatch = [];
-    this.adtsBatchPtsMs = 0;
-    this.decodeChain = Promise.resolve();
-
-    this.initVideoDecoder();
+    this.initDecodersAndAudio();
     this.connect();
     this.startRenderLoop();
   }
 
-  async initVideoDecoder() {
+  async initDecodersAndAudio() {
     try {
-      let chosenConfig = null;
+      // 1. Probe H.264 VideoDecoder support
+      let chosenVideoConfig = null;
       if (typeof window.VideoDecoder?.isConfigSupported === 'function') {
-        for (const cfg of DECODER_CANDIDATES) {
+        for (const cfg of VIDEO_DECODER_CANDIDATES) {
           try {
             const support = await window.VideoDecoder.isConfigSupported(cfg);
             if (support?.supported) {
-              chosenConfig = support.config || cfg;
+              chosenVideoConfig = support.config || cfg;
               break;
             }
           } catch {
@@ -84,22 +191,70 @@ export class WebCodecsPlayer {
           }
         }
       } else {
-        chosenConfig = DECODER_CANDIDATES[0];
+        chosenVideoConfig = VIDEO_DECODER_CANDIDATES[0];
+      }
+
+      // 2. Probe Opus AudioDecoder support
+      const audioConfig = { codec: 'opus', sampleRate: this.sampleRate, numberOfChannels: 2 };
+      let audioSupported = true;
+      if (typeof window.AudioDecoder?.isConfigSupported === 'function') {
+        try {
+          const support = await window.AudioDecoder.isConfigSupported(audioConfig);
+          audioSupported = Boolean(support?.supported);
+        } catch {
+          audioSupported = false;
+        }
       }
 
       if (this.destroyed) return;
-      if (!chosenConfig) {
-        this.onDecoderError?.('H.264 WebCodecs decoder not supported in this browser');
+      if (!chosenVideoConfig || !audioSupported) {
+        this.onDecoderError?.(
+          !chosenVideoConfig
+            ? 'H.264 WebCodecs decoder not supported in this browser'
+            : 'Opus WebCodecs audio decoder not supported in this browser'
+        );
         return;
       }
 
+      // 3. Initialize single continuous AudioContext + AudioWorkletNode ring buffer
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      this.audioCtx = new AudioCtx({ sampleRate: this.sampleRate });
+      this.gainNode = this.audioCtx.createGain();
+      this.gainNode.gain.value = this.volume;
+      this.gainNode.connect(this.audioCtx.destination);
+
+      const blob = new Blob([AUDIO_WORKLET_CODE], { type: 'application/javascript' });
+      const workletUrl = URL.createObjectURL(blob);
+      try {
+        await this.audioCtx.audioWorklet.addModule(workletUrl);
+      } finally {
+        URL.revokeObjectURL(workletUrl);
+      }
+      if (this.destroyed) return;
+
+      this.workletNode = new window.AudioWorkletNode(this.audioCtx, 'tesla-ring-buffer', {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+      });
+      this.workletNode.port.onmessage = (e) => {
+        if (this.destroyed) return;
+        const msg = e.data;
+        if (msg?.type === 'clock') {
+          this.workletClockSec = msg.timelineSamples / this.sampleRate;
+          this.workletClockUpdatedAtMs = performance.now();
+        }
+      };
+      this.workletNode.connect(this.gainNode);
+
+      // 4. Configure VideoDecoder
       this.videoDecoder = new window.VideoDecoder({
         output: (frame) => {
           if (this.destroyed) {
             frame.close();
             return;
           }
-          while (this.videoQueue.length > 120) {
+          while (this.videoQueue.length > 90) {
             const old = this.videoQueue.shift();
             old?.close();
           }
@@ -116,21 +271,64 @@ export class WebCodecsPlayer {
           }
         },
       });
+      this.videoDecoder.configure(chosenVideoConfig);
+      this.videoDecoderReady = true;
 
-      this.videoDecoder.configure(chosenConfig);
-      this.decoderReady = true;
+      // 5. Configure stateful Opus AudioDecoder
+      this.audioDecoder = new window.AudioDecoder({
+        output: (audioData) => {
+          try {
+            if (this.destroyed || this.paused || !this.workletNode) return;
+            const frames = audioData.numberOfFrames;
+            if (!frames) return;
+            const left = new Float32Array(frames);
+            const right = new Float32Array(frames);
+            audioData.copyTo(left, { planeIndex: 0, format: 'f32-planar' });
+            audioData.copyTo(right, {
+              planeIndex: audioData.numberOfChannels > 1 ? 1 : 0,
+              format: 'f32-planar',
+            });
+            if (this.firstAudioPtsSec === null) {
+              this.firstAudioPtsSec = (audioData.timestamp || 0) / 1_000_000;
+            }
+            this.workletNode.port.postMessage({ type: 'push', left, right }, [
+              left.buffer,
+              right.buffer,
+            ]);
+          } catch (e) {
+            console.error('[WebCodecs audio copy]', e);
+          } finally {
+            audioData.close();
+          }
+        },
+        error: (err) => {
+          console.error('[WebCodecs AudioDecoder]', err);
+          if (!this.destroyed) {
+            this.onDecoderError?.(err?.message || 'AudioDecoder error');
+          }
+        },
+      });
+      this.audioDecoder.configure(audioConfig);
+      this.audioDecoderReady = true;
 
-      // Flush any video chunks that arrived while isConfigSupported was resolving
+      // Flush packets that arrived while decoders & worklet were initializing
       if (this.pendingVideoChunks.length > 0) {
-        const queued = this.pendingVideoChunks;
+        const queuedV = this.pendingVideoChunks;
         this.pendingVideoChunks = [];
-        for (const c of queued) {
+        for (const c of queuedV) {
           this.decodeVideoPacket(c.payload, c.isKey, c.ptsMs);
+        }
+      }
+      if (this.pendingAudioChunks.length > 0) {
+        const queuedA = this.pendingAudioChunks;
+        this.pendingAudioChunks = [];
+        for (const c of queuedA) {
+          this.decodeAudioPacket(c.payload, c.ptsMs);
         }
       }
     } catch (err) {
       if (!this.destroyed) {
-        this.onDecoderError?.(err?.message || 'VideoDecoder init failed');
+        this.onDecoderError?.(err?.message || 'WebCodecs initialization failed');
       }
     }
   }
@@ -155,113 +353,21 @@ export class WebCodecsPlayer {
     }
   }
 
-  flushAudioSources() {
-    this.audioEpoch++;
-    for (const src of this.activeSources) {
-      try {
-        src.onended = null;
-        src.stop();
-        src.disconnect();
-      } catch {}
-    }
-    this.activeSources.clear();
-    this.adtsBatch = [];
-    // Swap to a brand-new GainNode so it is physically impossible for any old scheduled
-    // AudioBufferSourceNode in Chromium's audio thread to bleed through and overlap.
-    if (this.audioCtx && this.audioCtx.state !== 'closed') {
-      try {
-        if (this.gainNode) {
-          this.gainNode.gain.value = 0;
-          this.gainNode.disconnect();
-        }
-        this.gainNode = this.audioCtx.createGain();
-        this.gainNode.gain.value = this.volume;
-        this.gainNode.connect(this.audioCtx.destination);
-      } catch {}
-    }
-  }
-
-  enqueueAdtsFrame(adtsBytes, ptsMs) {
+  decodeAudioPacket(payload, ptsMs) {
     if (this.paused) return;
-    if (this.adtsBatch.length === 0) {
-      this.adtsBatchPtsMs = ptsMs;
-    }
-    this.adtsBatch.push(adtsBytes);
-
-    // Flush every 8 AAC frames (~185ms) for gapless, low-overhead decodeAudioData
-    if (this.adtsBatch.length >= 8) {
-      const totalLen = this.adtsBatch.reduce((acc, b) => acc + b.length, 0);
-      const merged = new Uint8Array(totalLen);
-      let off = 0;
-      for (const b of this.adtsBatch) {
-        merged.set(b, off);
-        off += b.length;
+    if (this.audioDecoder && this.audioDecoder.state === 'configured') {
+      try {
+        this.audioDecoder.decode(
+          new window.EncodedAudioChunk({
+            type: 'key',
+            timestamp: ptsMs * 1000,
+            data: payload,
+          })
+        );
+      } catch (e) {
+        console.error('[WebCodecs audio decode]', e);
       }
-      const batchPtsSec = this.adtsBatchPtsMs / 1000;
-      const epoch = this.audioEpoch;
-      this.adtsBatch = [];
-
-      // Serialize decodeAudioData calls in exact arrival order so chunks never overlap
-      this.decodeChain = this.decodeChain
-        .then(() => this.decodeAndSchedule(merged.buffer, batchPtsSec, epoch))
-        .catch(() => {});
     }
-  }
-
-  async decodeAndSchedule(arrayBuffer, ptsSec, epoch) {
-    if (
-      this.destroyed ||
-      this.paused ||
-      epoch !== this.audioEpoch ||
-      !this.audioCtx ||
-      this.audioCtx.state === 'closed'
-    ) {
-      return;
-    }
-    let audioBuffer;
-    try {
-      audioBuffer = await this.audioCtx.decodeAudioData(arrayBuffer);
-    } catch {
-      return;
-    }
-    if (
-      this.destroyed ||
-      this.paused ||
-      epoch !== this.audioEpoch ||
-      !this.audioCtx ||
-      this.audioCtx.state === 'closed'
-    ) {
-      return;
-    }
-
-    const now = this.audioCtx.currentTime;
-    if (this.audioStartCtxTime === null) {
-      // Smooth ~900ms startup pre-buffer
-      this.nextAudioTime = now + 0.9;
-      this.audioStartCtxTime = this.nextAudioTime;
-      this.firstAudioPtsSec = ptsSec;
-    } else if (this.nextAudioTime < now + 0.01) {
-      // Minor mid-stream underrun: re-cushion gently by 180ms without overlapping
-      const shift = now + 0.18 - this.nextAudioTime;
-      this.nextAudioTime = now + 0.18;
-      this.audioStartCtxTime += shift;
-    } else if (this.nextAudioTime > now + 3.0) {
-      // Burst after network lag: MUST stop all already-scheduled sources BEFORE resetting
-      // nextAudioTime backwards, otherwise old & new audio play simultaneously (double audio)!
-      this.flushAudioSources();
-      this.nextAudioTime = now + 0.25;
-      this.audioStartCtxTime = this.nextAudioTime;
-      this.firstAudioPtsSec = ptsSec;
-    }
-
-    const src = this.audioCtx.createBufferSource();
-    src.buffer = audioBuffer;
-    src.connect(this.gainNode);
-    this.activeSources.add(src);
-    src.onended = () => this.activeSources.delete(src);
-
-    src.start(this.nextAudioTime);
-    this.nextAudioTime += audioBuffer.duration;
   }
 
   connect() {
@@ -282,11 +388,11 @@ export class WebCodecsPlayer {
       const flags = bytes[1];
       const view = new DataView(ev.data);
       const ptsMs = view.getUint32(2, false);
-      const payload = bytes.slice(6); // own copy for async decodeAudioData / VideoDecoder
+      const payload = bytes.slice(6);
 
       if (type === 1) {
         const isKey = (flags & 1) === 1;
-        if (!this.decoderReady) {
+        if (!this.videoDecoderReady) {
           if (this.pendingVideoChunks.length < 60) {
             this.pendingVideoChunks.push({ payload, isKey, ptsMs });
           }
@@ -294,7 +400,13 @@ export class WebCodecsPlayer {
         }
         this.decodeVideoPacket(payload, isKey, ptsMs);
       } else if (type === 2) {
-        this.enqueueAdtsFrame(payload, ptsMs);
+        if (!this.audioDecoderReady) {
+          if (this.pendingAudioChunks.length < 120) {
+            this.pendingAudioChunks.push({ payload, ptsMs });
+          }
+          return;
+        }
+        this.decodeAudioPacket(payload, ptsMs);
       }
     };
 
@@ -317,25 +429,33 @@ export class WebCodecsPlayer {
       if (this.paused || !this.videoQueue.length || !this.ctx || !this.canvas) return;
 
       let frameToDraw = null;
+
       if (
         this.audioCtx?.state === 'running' &&
-        this.audioStartCtxTime !== null &&
+        this.workletClockSec !== null &&
         this.firstAudioPtsSec !== null
       ) {
-        const mediaClockSec =
-          this.firstAudioPtsSec + (this.audioCtx.currentTime - this.audioStartCtxTime);
+        // Extrapolate smoothly between ~80ms worklet clock updates
+        const extrapSec = Math.min(0.12, Math.max(0, (nowMs - this.workletClockUpdatedAtMs) / 1000));
+        const mediaClockSec = this.firstAudioPtsSec + this.workletClockSec + extrapSec;
+
         while (this.videoQueue.length > 0) {
           const head = this.videoQueue[0];
           const frameSec = (head.timestamp || 0) / 1_000_000;
-          if (frameSec <= mediaClockSec + 0.04) {
+          if (frameSec <= mediaClockSec + 0.025) {
             if (frameToDraw) frameToDraw.close();
             frameToDraw = this.videoQueue.shift();
           } else {
             break;
           }
         }
-      } else if (nowMs - this.lastDrawTimeMs >= 32) {
-        // Audio context suspended (awaiting user gesture): pace video smoothly at ~30fps
+      } else if (!this.drewFirstFrame) {
+        // Draw the initial keyframe right away while audio pre-buffers
+        frameToDraw = this.videoQueue.shift();
+        this.drewFirstFrame = true;
+        this.lastDrawTimeMs = nowMs;
+      } else if (this.audioCtx?.state !== 'running' && nowMs - this.lastDrawTimeMs >= 33) {
+        // AudioContext suspended (awaiting tap): pace smoothly at ~30fps
         frameToDraw = this.videoQueue.shift();
         this.lastDrawTimeMs = nowMs;
       }
@@ -369,6 +489,7 @@ export class WebCodecsPlayer {
 
   pause() {
     this.paused = true;
+    this.workletNode?.port.postMessage({ type: 'pause', value: true });
     if (this.audioCtx && this.audioCtx.state === 'running') {
       this.audioCtx.suspend().catch(() => {});
     }
@@ -379,6 +500,7 @@ export class WebCodecsPlayer {
 
   play() {
     this.paused = false;
+    this.workletNode?.port.postMessage({ type: 'pause', value: false });
     this.unlockAudio();
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'resume' }));
@@ -390,19 +512,28 @@ export class WebCodecsPlayer {
     this.destroyed = true;
     if (this.rafId) cancelAnimationFrame(this.rafId);
     this.pendingVideoChunks = [];
+    this.pendingAudioChunks = [];
     for (const f of this.videoQueue) {
       try {
         f.close();
       } catch {}
     }
     this.videoQueue = [];
-    this.flushAudioSources();
-    this.adtsBatch = [];
+    try {
+      this.workletNode?.port.postMessage({ type: 'clear' });
+      this.workletNode?.disconnect();
+    } catch {}
+    try {
+      this.gainNode?.disconnect();
+    } catch {}
     try {
       this.ws?.close();
     } catch {}
     try {
       if (this.videoDecoder?.state !== 'closed') this.videoDecoder?.close();
+    } catch {}
+    try {
+      if (this.audioDecoder?.state !== 'closed') this.audioDecoder?.close();
     } catch {}
     try {
       if (this.audioCtx?.state !== 'closed') this.audioCtx?.close();
