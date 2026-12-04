@@ -437,17 +437,26 @@ export class WebCodecsPlayer {
         this.firstAudioPtsSec !== null
       ) {
         // Extrapolate smoothly between ~80ms worklet clock updates
-        const extrapSec = Math.min(0.12, Math.max(0, (nowMs - this.workletClockUpdatedAtMs) / 1000));
+        const extrapSec = Math.min(0.1, Math.max(0, (nowMs - this.workletClockUpdatedAtMs) / 1000));
         const mediaClockSec = this.firstAudioPtsSec + this.workletClockSec + extrapSec;
 
-        while (this.videoQueue.length > 0) {
-          const head = this.videoQueue[0];
-          const frameSec = (head.timestamp || 0) / 1_000_000;
-          if (frameSec <= mediaClockSec + 0.025) {
-            if (frameToDraw) frameToDraw.close();
-            frameToDraw = this.videoQueue.shift();
+        // Smooth catch-up: advance at most 1 frame per tick unless >250ms behind audio
+        const head = this.videoQueue[0];
+        const headSec = (head.timestamp || 0) / 1_000_000;
+        if (headSec <= mediaClockSec + 0.025) {
+          if (mediaClockSec - headSec > 0.25) {
+            // Truly behind: skip stale frames up to mediaClockSec
+            while (this.videoQueue.length > 0) {
+              const cur = this.videoQueue[0];
+              if ((cur.timestamp || 0) / 1_000_000 <= mediaClockSec + 0.02) {
+                if (frameToDraw) frameToDraw.close();
+                frameToDraw = this.videoQueue.shift();
+              } else {
+                break;
+              }
+            }
           } else {
-            break;
+            frameToDraw = this.videoQueue.shift();
           }
         }
       } else if (!this.drewFirstFrame) {

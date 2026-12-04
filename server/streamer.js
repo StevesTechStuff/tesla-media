@@ -302,8 +302,9 @@ export function attachStreamWebSocket(httpServer) {
       const mediaType = urlObj.searchParams.get('mediaType') || 'Video';
       const rawSpeed = Number(urlObj.searchParams.get('speed') || 1);
       const speed = !isLive && [1, 1.25, 1.5, 2].includes(rawSpeed) ? rawSpeed : 1;
-      // Pace slightly ahead (1.03x) on non-live VOD so client's ring buffer stays cushioned over LTE
-      const paceArgs = isLive ? [] : ['-readrate', (speed * 1.03).toFixed(2)];
+      // Use exact 1.0x (-re) pacing so client audio/video buffers never drift or trim-jump
+      const paceArgs = isLive ? [] : speed === 1 ? ['-re'] : ['-readrate', String(speed)];
+      console.log(`[stream] source=${source} codec=${codec} quality=${quality} start=${start} speed=${speed} live=${isLive}`);
 
       const useH264 = codec === 'h264' && mediaType !== 'Audio';
       const profile = useH264
@@ -355,6 +356,7 @@ export function attachStreamWebSocket(httpServer) {
           subtitleStreamIndex,
         });
 
+        args.push('-fflags', '+genpts');
         args.push(...paceArgs);
         args.push(
           '-headers',
@@ -384,14 +386,16 @@ export function attachStreamWebSocket(httpServer) {
           }
 
           if (hls?.videoUrl) {
-            args.push(...paceArgs);
+            args.push('-fflags', '+genpts');
+        args.push(...paceArgs);
             args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
             if (start > 0 && !isLive) args.push('-ss', String(start));
             args.push('-i', hls.videoUrl);
 
             if (hls.audioUrl) {
               hasSeparateAudioInput = true;
-              args.push(...paceArgs);
+              args.push('-fflags', '+genpts');
+        args.push(...paceArgs);
               args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
               if (start > 0 && !isLive) args.push('-ss', String(start));
               args.push('-i', hls.audioUrl);
@@ -438,7 +442,8 @@ export function attachStreamWebSocket(httpServer) {
               const msg = d.toString().trim();
               if (msg) console.error('[yt-dlp]', msg);
             });
-            args.push(...paceArgs);
+            args.push('-fflags', '+genpts');
+        args.push(...paceArgs);
             args.push('-i', 'pipe:0');
           }
         } else {
@@ -586,18 +591,22 @@ export function attachStreamWebSocket(httpServer) {
         }
       });
 
-      const pausedStreams = new WeakSet();
-      const sendWithBackpressure = (packet, streamToPause) => {
+      let backpressurePaused = false;
+      const sendWithBackpressure = (packet) => {
         if (ws.readyState !== ws.OPEN) return;
         ws.send(packet, { binary: true });
-        if (ws.bufferedAmount > 1024 * 1024 && streamToPause && !pausedStreams.has(streamToPause)) {
-          pausedStreams.add(streamToPause);
-          streamToPause.pause();
+        if (ws.bufferedAmount > 2 * 1024 * 1024 && !backpressurePaused) {
+          backpressurePaused = true;
+          ffmpeg.stdout?.pause();
+          ffmpeg.stdio[3]?.pause();
           const checkDrain = setInterval(() => {
-            if (closed || ws.readyState !== ws.OPEN || ws.bufferedAmount < 256 * 1024) {
+            if (closed || ws.readyState !== ws.OPEN || ws.bufferedAmount < 512 * 1024) {
               clearInterval(checkDrain);
-              pausedStreams.delete(streamToPause);
-              if (!closed) streamToPause.resume();
+              backpressurePaused = false;
+              if (!closed) {
+                ffmpeg.stdout?.resume();
+                ffmpeg.stdio[3]?.resume();
+              }
             }
           }, 50);
         }
@@ -605,10 +614,10 @@ export function attachStreamWebSocket(httpServer) {
 
       if (useH264) {
         const pushH264 = createH264Splitter(profile.fps, (au, isKey, ptsMs) => {
-          sendWithBackpressure(makePacket(1, isKey ? 1 : 0, ptsMs, au), ffmpeg.stdout);
+          sendWithBackpressure(makePacket(1, isKey ? 1 : 0, ptsMs, au));
         });
         const pushOpus = createOggOpusSplitter((opusPkt, ptsMs) => {
-          sendWithBackpressure(makePacket(2, 0, ptsMs, opusPkt), ffmpeg.stdio[3]);
+          sendWithBackpressure(makePacket(2, 0, ptsMs, opusPkt));
         });
         ffmpeg.stdout.on('data', pushH264);
         if (ffmpeg.stdio[3]) {
@@ -616,7 +625,7 @@ export function attachStreamWebSocket(httpServer) {
         }
       } else {
         ffmpeg.stdout.on('data', (chunk) => {
-          sendWithBackpressure(chunk, ffmpeg.stdout);
+          sendWithBackpressure(chunk);
         });
       }
 
