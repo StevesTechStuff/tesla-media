@@ -17,11 +17,10 @@ export function supportsWebCodecs() {
 }
 
 const VIDEO_DECODER_CANDIDATES = [
+  { codec: 'avc1.4D4028', hardwareAcceleration: 'no-preference', optimizeForLatency: true },
+  { codec: 'avc1.4D4028', hardwareAcceleration: 'prefer-software', optimizeForLatency: true },
   { codec: 'avc1.42C028', hardwareAcceleration: 'no-preference', optimizeForLatency: true },
-  { codec: 'avc1.42C028', hardwareAcceleration: 'prefer-software', optimizeForLatency: true },
-  { codec: 'avc1.42E028', hardwareAcceleration: 'no-preference', optimizeForLatency: true },
   { codec: 'avc1.42001f', hardwareAcceleration: 'no-preference', optimizeForLatency: true },
-  { codec: 'avc1.42001f', hardwareAcceleration: 'prefer-software', optimizeForLatency: true },
 ];
 
 const AUDIO_WORKLET_CODE = `
@@ -452,14 +451,14 @@ export class WebCodecsPlayer {
         }
 
         const headSec = rawHeadSec + this.videoClockOffsetSec;
-        if (headSec <= mediaClockSec + 0.03) {
+        if (headSec <= mediaClockSec + 0.008) {
           // Only drop frames if a real backlog (>15 frames = 0.5s) has built up AND we are >0.4s behind
           if (this.videoQueue.length > 15 && mediaClockSec - headSec > 0.4) {
             let skipped = 0;
             while (this.videoQueue.length > 2 && skipped < 8) {
               const cur = this.videoQueue[0];
               const curSec = (cur.timestamp || 0) / 1_000_000 + this.videoClockOffsetSec;
-              if (curSec <= mediaClockSec + 0.02) {
+              if (curSec <= mediaClockSec + 0.008) {
                 if (frameToDraw) frameToDraw.close();
                 frameToDraw = this.videoQueue.shift();
                 skipped++;

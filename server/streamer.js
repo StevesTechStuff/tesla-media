@@ -36,11 +36,11 @@ const MPEG1_PROFILES = {
   '1080p': { height: 1080, vBitrate: '3000k', maxRate: '3800k', bufSize: '2000k', aBitrate: '192k', fps: 25 },
 };
 
-// H.264 uses roughly half the cellular bandwidth of MPEG-1 at higher visual quality
+// H.264 Main profile (CABAC) delivers sharp 1080p at roughly half MPEG-1 bandwidth
 const H264_PROFILES = {
-  '480p': { height: 480, vBitrate: '550k', maxRate: '750k', bufSize: '750k', aBitrate: '96k', fps: 30 },
-  '720p': { height: 720, vBitrate: '1100k', maxRate: '1450k', bufSize: '1450k', aBitrate: '96k', fps: 30 },
-  '1080p': { height: 1080, vBitrate: '1800k', maxRate: '2400k', bufSize: '2400k', aBitrate: '96k', fps: 30 },
+  '480p': { height: 480, vBitrate: '700k', maxRate: '950k', bufSize: '950k', aBitrate: '96k', fps: 30 },
+  '720p': { height: 720, vBitrate: '1500k', maxRate: '2000k', bufSize: '2000k', aBitrate: '96k', fps: 30 },
+  '1080p': { height: 1080, vBitrate: '2800k', maxRate: '3600k', bufSize: '3600k', aBitrate: '96k', fps: 30 },
 };
 
 function makePacket(type, flags, ptsMs, payload) {
@@ -495,15 +495,15 @@ export function attachStreamWebSocket(httpServer) {
           'pipe:1'
         );
       } else if (useH264) {
-        // WebCodecs H.264 + Opus Canvas mode:
-        // fd 1 -> Single-slice H.264 Annex-B (threads=2 + ultrafast = steady 30fps, zero 8-frame bursts!)
+        // WebCodecs H.264 Main (CABAC) + Opus Canvas mode:
+        // fd 1 -> Single-slice H.264 Annex-B (threads=2 + veryfast + main = sharp 1080p, steady 30fps)
         // fd 3 -> Ogg/Opus stereo 48kHz (20ms packets, zero priming drift)
         args.push(
           '-threads', '2',
           '-map', '0:v:0',
           '-c:v', 'libx264',
-          '-preset', 'ultrafast',
-          '-profile:v', 'baseline',
+          '-preset', 'veryfast',
+          '-profile:v', 'main',
           '-level', '4.0',
           '-pix_fmt', 'yuv420p',
           '-vf', vf,
