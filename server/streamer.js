@@ -356,7 +356,6 @@ export function attachStreamWebSocket(httpServer) {
           subtitleStreamIndex,
         });
 
-        args.push('-fflags', '+genpts');
         args.push(...paceArgs);
         args.push(
           '-headers',
@@ -497,13 +496,13 @@ export function attachStreamWebSocket(httpServer) {
         );
       } else if (useH264) {
         // WebCodecs H.264 + Opus Canvas mode:
-        // fd 1 -> Single-slice H.264 Annex-B (sliced-threads=0:slices=1 so 1 frame = 1 NAL!)
+        // fd 1 -> Single-slice H.264 Annex-B (threads=2 + ultrafast = steady 30fps, zero 8-frame bursts!)
         // fd 3 -> Ogg/Opus stereo 48kHz (20ms packets, zero priming drift)
         args.push(
-          '-threads', '8',
+          '-threads', '2',
           '-map', '0:v:0',
           '-c:v', 'libx264',
-          '-preset', 'superfast',
+          '-preset', 'ultrafast',
           '-profile:v', 'baseline',
           '-level', '4.0',
           '-pix_fmt', 'yuv420p',

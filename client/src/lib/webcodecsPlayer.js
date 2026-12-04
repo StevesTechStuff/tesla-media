@@ -164,6 +164,7 @@ export class WebCodecsPlayer {
     this.volume = Math.max(0, Math.min(1, volume));
     this.sampleRate = 48000;
     this.firstAudioPtsSec = null;
+    this.videoClockOffsetSec = null;
     this.workletClockSec = null;
     this.workletClockUpdatedAtMs = 0;
     this.workletNode = null;
@@ -440,17 +441,28 @@ export class WebCodecsPlayer {
         const extrapSec = Math.min(0.1, Math.max(0, (nowMs - this.workletClockUpdatedAtMs) / 1000));
         const mediaClockSec = this.firstAudioPtsSec + this.workletClockSec + extrapSec;
 
-        // Smooth catch-up: advance at most 1 frame per tick unless >250ms behind audio
         const head = this.videoQueue[0];
-        const headSec = (head.timestamp || 0) / 1_000_000;
-        if (headSec <= mediaClockSec + 0.025) {
-          if (mediaClockSec - headSec > 0.25) {
-            // Truly behind: skip stale frames up to mediaClockSec
-            while (this.videoQueue.length > 0) {
+        const rawHeadSec = (head.timestamp || 0) / 1_000_000;
+
+        // If audio started slightly ahead of the first video frame (common on MKV -ss seeks),
+        // anchor a one-time offset so video isn't permanently treated as "late" and dropped!
+        if (this.videoClockOffsetSec === null) {
+          const lag = mediaClockSec - rawHeadSec;
+          this.videoClockOffsetSec = lag > 0.2 && lag < 2.5 ? lag : 0;
+        }
+
+        const headSec = rawHeadSec + this.videoClockOffsetSec;
+        if (headSec <= mediaClockSec + 0.03) {
+          // Only drop frames if a real backlog (>15 frames = 0.5s) has built up AND we are >0.4s behind
+          if (this.videoQueue.length > 15 && mediaClockSec - headSec > 0.4) {
+            let skipped = 0;
+            while (this.videoQueue.length > 2 && skipped < 8) {
               const cur = this.videoQueue[0];
-              if ((cur.timestamp || 0) / 1_000_000 <= mediaClockSec + 0.02) {
+              const curSec = (cur.timestamp || 0) / 1_000_000 + this.videoClockOffsetSec;
+              if (curSec <= mediaClockSec + 0.02) {
                 if (frameToDraw) frameToDraw.close();
                 frameToDraw = this.videoQueue.shift();
+                skipped++;
               } else {
                 break;
               }
