@@ -35,6 +35,14 @@ function toPlayableItem(item, auth) {
     subtitle = String(item.ProductionYear);
   }
 
+  const streams = item.MediaSources?.[0]?.MediaStreams || item.MediaStreams || [];
+  const audios = streams.filter((s) => s.Type === 'Audio');
+  const preferredAudio =
+    audios.find((s) => s.IsDefault) ||
+    audios.find((s) => /^(en|eng)/i.test(s.Language || '')) ||
+    audios[0] ||
+    null;
+
   return {
     source: 'jellyfin',
     id: item.Id,
@@ -44,6 +52,7 @@ function toPlayableItem(item, auth) {
     durationSeconds: ticksToSeconds(item.RunTimeTicks),
     resumeSeconds: ticksToSeconds(item.UserData?.PlaybackPositionTicks),
     mediaSourceId: item.MediaSources?.[0]?.Id || item.Id,
+    defaultAudioIndex: preferredAudio ? preferredAudio.Index : null,
     mediaType: isAudio ? 'Audio' : 'Video',
     isLive,
     isPlayed: Boolean(item.UserData?.Played),

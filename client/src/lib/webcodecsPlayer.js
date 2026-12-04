@@ -28,7 +28,7 @@ const AUDIO_WORKLET_CODE = `
 class TeslaRingBufferProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.capacity = 48000 * 4; // 4 seconds stereo @ 48kHz
+    this.capacity = 48000 * 5; // 5 seconds stereo @ 48kHz
     this.left = new Float32Array(this.capacity);
     this.right = new Float32Array(this.capacity);
     this.readIdx = 0;
@@ -36,10 +36,10 @@ class TeslaRingBufferProcessor extends AudioWorkletProcessor {
     this.buffered = 0;
     this.paused = false;
     this.started = false;
-    this.prebufferSamples = Math.floor(48000 * 0.45); // 450ms LTE jitter cushion
-    this.rebufferSamples = Math.floor(48000 * 0.25);  // 250ms re-cushion after underrun
-    this.maxBufferedSamples = Math.floor(48000 * 2.2);
-    this.trimTargetSamples = Math.floor(48000 * 0.5);
+    this.prebufferSamples = Math.floor(48000 * 0.9); // 900ms LTE jitter cushion
+    this.rebufferSamples = Math.floor(48000 * 0.65); // 650ms re-cushion after underrun
+    this.maxBufferedSamples = Math.floor(48000 * 3.5);
+    this.trimTargetSamples = Math.floor(48000 * 1.2);
     this.timelineSamples = 0;
     this.quantaCount = 0;
 
@@ -255,7 +255,7 @@ export class WebCodecsPlayer {
             frame.close();
             return;
           }
-          while (this.videoQueue.length > 90) {
+          while (this.videoQueue.length > 150) {
             const old = this.videoQueue.shift();
             old?.close();
           }

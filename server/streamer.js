@@ -38,9 +38,9 @@ const MPEG1_PROFILES = {
 
 // H.264 uses roughly half the cellular bandwidth of MPEG-1 at higher visual quality
 const H264_PROFILES = {
-  '480p': { height: 480, vBitrate: '600k', maxRate: '800k', bufSize: '600k', aBitrate: '128k', fps: 30 },
-  '720p': { height: 720, vBitrate: '1200k', maxRate: '1600k', bufSize: '1200k', aBitrate: '128k', fps: 30 },
-  '1080p': { height: 1080, vBitrate: '2200k', maxRate: '2800k', bufSize: '2000k', aBitrate: '160k', fps: 30 },
+  '480p': { height: 480, vBitrate: '550k', maxRate: '750k', bufSize: '750k', aBitrate: '96k', fps: 30 },
+  '720p': { height: 720, vBitrate: '1100k', maxRate: '1450k', bufSize: '1450k', aBitrate: '96k', fps: 30 },
+  '1080p': { height: 1080, vBitrate: '1800k', maxRate: '2400k', bufSize: '2400k', aBitrate: '96k', fps: 30 },
 };
 
 function makePacket(type, flags, ptsMs, payload) {
@@ -302,7 +302,8 @@ export function attachStreamWebSocket(httpServer) {
       const mediaType = urlObj.searchParams.get('mediaType') || 'Video';
       const rawSpeed = Number(urlObj.searchParams.get('speed') || 1);
       const speed = !isLive && [1, 1.25, 1.5, 2].includes(rawSpeed) ? rawSpeed : 1;
-      const paceArgs = isLive ? [] : speed === 1 ? ['-re'] : ['-readrate', String(speed)];
+      // Pace slightly ahead (1.03x) on non-live VOD so client's ring buffer stays cushioned over LTE
+      const paceArgs = isLive ? [] : ['-readrate', (speed * 1.03).toFixed(2)];
 
       const useH264 = codec === 'h264' && mediaType !== 'Audio';
       const profile = useH264
@@ -317,6 +318,7 @@ export function attachStreamWebSocket(httpServer) {
       ];
       let usePipeInput = false;
       let hasSeparateAudioInput = false;
+      let directAudioStreamIndex = null;
       let resolvedYoutubeId = null;
 
       if (source === 'jellyfin') {
@@ -329,6 +331,16 @@ export function attachStreamWebSocket(httpServer) {
         if (!serverUrl || !token || !itemId) {
           ws.close(1008, 'Missing Jellyfin stream parameters');
           return;
+        }
+        const hasSub =
+          subtitleStreamIndex !== null &&
+          subtitleStreamIndex !== '' &&
+          Number(subtitleStreamIndex) >= 0;
+        if (!isLive && !hasSub && audioStreamIndex !== null && audioStreamIndex !== '') {
+          const parsedIdx = Number(audioStreamIndex);
+          if (Number.isInteger(parsedIdx) && parsedIdx >= 0) {
+            directAudioStreamIndex = parsedIdx;
+          }
         }
         const videoUrl = buildJellyfinStreamUrl({
           serverUrl,
@@ -461,7 +473,11 @@ export function attachStreamWebSocket(httpServer) {
           ? `aresample=async=1000:min_hard_comp=0.100:first_pts=0,atempo=${speed}`
           : 'aresample=async=1000:min_hard_comp=0.100:first_pts=0';
 
-      const audioMap = hasSeparateAudioInput ? '1:a:0?' : '0:a:0?';
+      const audioMap = hasSeparateAudioInput
+        ? '1:a:0?'
+        : directAudioStreamIndex !== null
+          ? `0:${directAudioStreamIndex}?`
+          : '0:a:0?';
 
       if (mediaType === 'Audio') {
         args.push(
@@ -479,10 +495,10 @@ export function attachStreamWebSocket(httpServer) {
         // fd 1 -> Single-slice H.264 Annex-B (sliced-threads=0:slices=1 so 1 frame = 1 NAL!)
         // fd 3 -> Ogg/Opus stereo 48kHz (20ms packets, zero priming drift)
         args.push(
-          '-threads', '4',
+          '-threads', '8',
           '-map', '0:v:0',
           '-c:v', 'libx264',
-          '-preset', 'veryfast',
+          '-preset', 'superfast',
           '-profile:v', 'baseline',
           '-level', '4.0',
           '-pix_fmt', 'yuv420p',

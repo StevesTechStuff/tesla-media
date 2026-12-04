@@ -85,7 +85,7 @@ export default function MediaPlayer({
   // Jellyfin Audio & Subtitle tracks
   const [audioTracks, setAudioTracks] = useState([]);
   const [subtitleTracks, setSubtitleTracks] = useState([]);
-  const [selectedAudioIndex, setSelectedAudioIndex] = useState(null);
+  const [selectedAudioIndex, setSelectedAudioIndex] = useState(item?.defaultAudioIndex ?? null);
   const [selectedSubtitleIndex, setSelectedSubtitleIndex] = useState(-1); // -1 = Off
 
   const mode = settings.playerMode; // 'canvas' | 'native'
@@ -142,7 +142,7 @@ export default function MediaPlayer({
   useEffect(() => {
     setAudioTracks([]);
     setSubtitleTracks([]);
-    setSelectedAudioIndex(null);
+    setSelectedAudioIndex(item?.defaultAudioIndex ?? null);
     setSelectedSubtitleIndex(-1);
     setShowTracks(false);
     setForceMpeg1(false);
@@ -158,14 +158,20 @@ export default function MediaPlayer({
         const subs = streams.filter((s) => s.Type === 'Subtitle');
         setAudioTracks(audios);
         setSubtitleTracks(subs);
-        // Leave selectedAudioIndex null by default so Jellyfin uses static direct stream
-        // without restarting playback; only send AudioStreamIndex when user picks another track.
+        // Auto-select Jellyfin's default or English audio track if not already chosen
+        if (item?.defaultAudioIndex == null && audios.length > 0) {
+          const preferred =
+            audios.find((a) => a.IsDefault) ||
+            audios.find((a) => /^(en|eng)/i.test(a.Language || '')) ||
+            audios[0];
+          if (preferred) setSelectedAudioIndex(preferred.Index);
+        }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [item?.id, item?.source, auth, isAudioOnly, item?.isLive]);
+  }, [item?.id, item?.source, item?.defaultAudioIndex, auth, isAudioOnly, item?.isLive]);
 
   // Schedule silent auto-reconnect through cellular dead zones & cell->Wi-Fi handoffs (up to 10 tries)
   const triggerAutoReconnect = useCallback((fallbackMsg) => {
@@ -1072,7 +1078,7 @@ export default function MediaPlayer({
 
             {/* Jellyfin Audio & Subtitles Picker */}
             {item.source === 'jellyfin' &&
-              (audioTracks.length > 1 || subtitleTracks.length > 0) && (
+              (audioTracks.length > 0 || subtitleTracks.length > 0) && (
                 <button
                   onClick={() => {
                     setShowTracks((s) => !s);
@@ -1083,10 +1089,10 @@ export default function MediaPlayer({
                       ? 'bg-purple-600/30 border-purple-500 text-purple-200'
                       : 'bg-zinc-900/80 border-zinc-700 text-zinc-300 hover:bg-zinc-800'
                   }`}
-                  title="Audio & Subtitles"
+                  title="Switch Audio Language & Subtitles"
                 >
                   <Subtitles className="w-3.5 h-3.5" />
-                  <span>CC</span>
+                  <span>Audio / CC</span>
                 </button>
               )}
 

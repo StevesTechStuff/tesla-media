@@ -603,10 +603,10 @@ export function buildJellyfinStreamUrl({
     audioStreamIndex !== '' &&
     audioStreamIndex !== null;
 
-  // For Canvas mode without Live TV, custom subtitle burn-in, or alternate audio:
-  // fetch the static file directly so Jellyfin does ZERO transcoding (no double-transcode skips!)
-  // and FFmpeg can do instant HTTP Range seeking (-ss <start>).
-  if (!forNative && !isLive && !hasSub && !hasCustomAudio) {
+  // For Canvas mode without Live TV or custom subtitle burn-in:
+  // fetch the static file directly so Jellyfin does ZERO transcoding (no double-transcode stutter!)
+  // and our own FFmpeg handles instant HTTP Range seeking (-ss) AND direct audio track selection (-map 0:<idx>).
+  if (!forNative && !isLive && !hasSub) {
     params.set('static', 'true');
     return `${base}/Videos/${encodeURIComponent(itemId)}/stream?${params.toString()}`;
   }
