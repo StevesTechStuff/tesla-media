@@ -90,6 +90,15 @@ app.get('/yt-activate', (req, res) => {
 </html>`);
 });
 
+// Lightweight client diagnostic log (helps debug Tesla in-car browser without DevTools)
+app.post('/api/client-log', (req, res) => {
+  const { event, detail } = req.body || {};
+  if (event) {
+    console.warn(`[client] ${String(event).slice(0, 60)}: ${String(detail || '').slice(0, 300)}`);
+  }
+  res.json({ ok: true });
+});
+
 app.get('/api/health', async (_req, res) => {
   let ffmpegOk = false;
   try {

@@ -17,8 +17,9 @@ export function supportsWebCodecs() {
 }
 
 const VIDEO_DECODER_CANDIDATES = [
+  { codec: 'avc1.42C028', hardwareAcceleration: 'no-preference', optimizeForLatency: true },
+  { codec: 'avc1.42C028', hardwareAcceleration: 'prefer-software', optimizeForLatency: true },
   { codec: 'avc1.42E028', hardwareAcceleration: 'no-preference', optimizeForLatency: true },
-  { codec: 'avc1.42E028', hardwareAcceleration: 'prefer-software', optimizeForLatency: true },
   { codec: 'avc1.42001f', hardwareAcceleration: 'no-preference', optimizeForLatency: true },
   { codec: 'avc1.42001f', hardwareAcceleration: 'prefer-software', optimizeForLatency: true },
 ];

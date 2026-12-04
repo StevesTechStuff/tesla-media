@@ -331,6 +331,14 @@ export default function MediaPlayer({
           },
           onDecoderError: (msg) => {
             if (destroyed) return;
+            fetch('/api/client-log', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                event: 'webcodecs-fallback',
+                detail: `${msg} (ua=${navigator.userAgent.slice(0, 120)})`,
+              }),
+            }).catch(() => {});
             // True client-side WebCodecs decoder failure -> fall back to JSMpeg once
             if (settings.canvasCodec === 'auto' && !forceMpeg1) {
               console.warn('[WebCodecs] Decoder unsupported/failed, falling back to JSMpeg:', msg);
